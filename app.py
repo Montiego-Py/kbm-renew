@@ -118,16 +118,36 @@ _SOLVED_JS = """
 })()
 """
 
+# iframe 藏在 shadow DOM 中，常规 querySelector 无法命中，须逐层递归
+_FIND_FRAME_JS = """
+    function findFrame(root) {
+        var fs = root.querySelectorAll('iframe');
+        for (var k = 0; k < fs.length; k++) {
+            if ((fs[k].src || '').indexOf('challenge') >= 0) return fs[k];
+        }
+        if (fs.length) return fs[0];
+        var all = root.querySelectorAll('*');
+        for (var n = 0; n < all.length; n++) {
+            if (all[n].shadowRoot) {
+                var r = findFrame(all[n].shadowRoot);
+                if (r) return r;
+            }
+        }
+        return null;
+    }
+"""
+
 _DIAG_JS = """
-(function(){
+(function(){""" + _FIND_FRAME_JS + """
     var i = document.querySelector('input[name="cf-turnstile-response"]');
-    var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+    var f = findFrame(document);
     var html = document.documentElement.outerHTML || '';
     var r = f ? f.getBoundingClientRect() : null;
     return {
         tokenLen: i && i.value ? i.value.length : 0,
         hasIframe: !!f,
         iframeSize: r ? Math.round(r.width) + 'x' + Math.round(r.height) : '-',
+        iframeSrc: f ? (f.src || '').slice(0, 80) : '-',
         successIcon: !!document.querySelector('#success-icon'),
         interactive: /ray-id|cf-challenge|challenge-platform|challenge-widget/i.test(html),
         url: location.href
@@ -136,37 +156,12 @@ _DIAG_JS = """
 """
 
 _TS_RECT_JS = """
-(function(){
-    var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]')
-         || document.querySelector('.cf-turnstile-wrapper iframe')
-         || document.querySelector('[data-callback="onCaptchaSuccess"] iframe');
+(function(){""" + _FIND_FRAME_JS + """
+    var f = findFrame(document);
     if (!f) return null;
     var b = f.getBoundingClientRect();
-    return {x: b.x, y: b.y, w: b.width, h: b.height};
-})()
-"""
-
-_TS_CHECKBOX_JS = """
-(function(){
-    function deep(root, sels, i) {
-        if (i >= sels.length) return null;
-        var el = null;
-        try { el = root.querySelector(sels[i]); } catch (e) {}
-        if (el) return el;
-        var all = root.querySelectorAll('*');
-        for (var j = 0; j < all.length; j++) {
-            if (all[j].shadowRoot) {
-                var r = deep(all[j].shadowRoot, sels, i);
-                if (r) return r;
-            }
-        }
-        return deep(root, sels, i + 1);
-    }
-    var el = deep(document, ['input[type="checkbox"]', '[role="checkbox"]', '.cb', '#checkbox'], 0);
-    if (!el) return null;
-    var b = el.getBoundingClientRect();
     if (!b.width || !b.height) return null;
-    return {x: b.x, y: b.y, w: b.width, h: b.height};
+    return {x: b.x, y: b.y, w: b.width, h: b.height, src: (f.src || '')};
 })()
 """
 
@@ -281,39 +276,12 @@ def _activate_window():
 def _cdp_click_turnstile(sb) -> bool:
     rect = sb.execute_script(_TS_RECT_JS)
     if not rect or not rect.get("w") or not rect.get("h"):
-        print("  ⚠️ 未定位到 Turnstile iframe")
+        print("  ⚠️ 未定位到 Turnstile iframe（含 shadow DOM）")
         return False
 
-    x = rect["x"] + 30
-    y = rect["y"] + 32
-
-    frame = None
-    for sel in ('iframe[src*="challenges.cloudflare.com"]',
-                '.cf-turnstile-wrapper iframe',
-                '[data-callback="onCaptchaSuccess"] iframe'):
-        try:
-            frame = sb.driver.find_element("css selector", sel)
-            if frame:
-                break
-        except Exception:
-            pass
-
-    if frame:
-        try:
-            sb.driver.switch_to.frame(frame)
-            cb = sb.execute_script(_TS_CHECKBOX_JS)
-            if cb:
-                x = rect["x"] + cb["x"] + cb["w"] / 2.0
-                y = rect["y"] + cb["y"] + cb["h"] / 2.0
-        except Exception:
-            pass
-        finally:
-            try:
-                sb.driver.switch_to.default_content()
-            except Exception:
-                pass
-
-    print(f"  🖱️ CDP 点击 Turnstile ({x:.0f}, {y:.0f})")
+    x = rect["x"] + min(30, rect["w"] * 0.1)
+    y = rect["y"] + rect["h"] / 2.0
+    print(f"  🖱️ CDP 点击 Turnstile ({x:.0f}, {y:.0f}) iframe={rect['w']:.0f}x{rect['h']:.0f}")
     try:
         sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
             "type": "mouseMoved", "x": x - 40, "y": y - 20,
