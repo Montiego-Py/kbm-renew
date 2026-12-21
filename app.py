@@ -100,15 +100,7 @@ _EXPAND_JS = """
         var s = window.getComputedStyle(el);
         if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
             el.style.overflow = 'visible';
-        el.style.minWidth = 'max-content';
     }
-    document.querySelectorAll('iframe').forEach(function(f){
-        if (f.src && f.src.includes('challenges.cloudflare.com')) {
-            f.style.width = '300px'; f.style.height = '65px';
-            f.style.minWidth = '300px';
-            f.style.visibility = 'visible'; f.style.opacity = '1';
-        }
-    });
     return 'done';
 })()
 """
@@ -123,6 +115,23 @@ _SOLVED_JS = """
 (function(){
     var i = document.querySelector('input[name="cf-turnstile-response"]');
     return !!(i && i.value && i.value.length > 20);
+})()
+"""
+
+_DIAG_JS = """
+(function(){
+    var i = document.querySelector('input[name="cf-turnstile-response"]');
+    var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+    var html = document.documentElement.outerHTML || '';
+    var r = f ? f.getBoundingClientRect() : null;
+    return {
+        tokenLen: i && i.value ? i.value.length : 0,
+        hasIframe: !!f,
+        iframeSize: r ? Math.round(r.width) + 'x' + Math.round(r.height) : '-',
+        successIcon: !!document.querySelector('#success-icon'),
+        interactive: /ray-id|cf-challenge|challenge-platform|challenge-widget/i.test(html),
+        url: location.href
+    };
 })()
 """
 
@@ -257,6 +266,7 @@ def handle_turnstile(sb) -> bool:
             return True
 
         print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
+        _activate_window()  # Xvfb 下 switch_to_window 不等于 X11 焦点，点击前须激活窗口
         try:
             sb.uc_gui_click_captcha()
         except Exception as e:
@@ -272,6 +282,10 @@ def handle_turnstile(sb) -> bool:
         print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
 
     print("  ❌ Turnstile 6 次均失败")
+    try:
+        print(f"  🔎 诊断信息: {sb.execute_script(_DIAG_JS)}")
+    except Exception as e:
+        print(f"  🔎 诊断信息获取失败: {e}")
     return False
 
 #  账户登录
