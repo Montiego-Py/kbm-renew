@@ -135,6 +135,41 @@ _DIAG_JS = """
 })()
 """
 
+_TS_RECT_JS = """
+(function(){
+    var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]')
+         || document.querySelector('.cf-turnstile-wrapper iframe')
+         || document.querySelector('[data-callback="onCaptchaSuccess"] iframe');
+    if (!f) return null;
+    var b = f.getBoundingClientRect();
+    return {x: b.x, y: b.y, w: b.width, h: b.height};
+})()
+"""
+
+_TS_CHECKBOX_JS = """
+(function(){
+    function deep(root, sels, i) {
+        if (i >= sels.length) return null;
+        var el = null;
+        try { el = root.querySelector(sels[i]); } catch (e) {}
+        if (el) return el;
+        var all = root.querySelectorAll('*');
+        for (var j = 0; j < all.length; j++) {
+            if (all[j].shadowRoot) {
+                var r = deep(all[j].shadowRoot, sels, i);
+                if (r) return r;
+            }
+        }
+        return deep(root, sels, i + 1);
+    }
+    var el = deep(document, ['input[type="checkbox"]', '[role="checkbox"]', '.cb', '#checkbox'], 0);
+    if (!el) return null;
+    var b = el.getBoundingClientRect();
+    if (!b.width || !b.height) return null;
+    return {x: b.x, y: b.y, w: b.width, h: b.height};
+})()
+"""
+
 _WININFO_JS = """
 (function(){
     return {
@@ -242,7 +277,66 @@ def _activate_window():
 #     except Exception:
 #         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
 
-#  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
+#  CDP 点击 Turnstile：按视口坐标派发输入事件，不依赖屏幕坐标与窗口焦点
+def _cdp_click_turnstile(sb) -> bool:
+    rect = sb.execute_script(_TS_RECT_JS)
+    if not rect or not rect.get("w") or not rect.get("h"):
+        print("  ⚠️ 未定位到 Turnstile iframe")
+        return False
+
+    x = rect["x"] + 30
+    y = rect["y"] + 32
+
+    frame = None
+    for sel in ('iframe[src*="challenges.cloudflare.com"]',
+                '.cf-turnstile-wrapper iframe',
+                '[data-callback="onCaptchaSuccess"] iframe'):
+        try:
+            frame = sb.driver.find_element("css selector", sel)
+            if frame:
+                break
+        except Exception:
+            pass
+
+    if frame:
+        try:
+            sb.driver.switch_to.frame(frame)
+            cb = sb.execute_script(_TS_CHECKBOX_JS)
+            if cb:
+                x = rect["x"] + cb["x"] + cb["w"] / 2.0
+                y = rect["y"] + cb["y"] + cb["h"] / 2.0
+        except Exception:
+            pass
+        finally:
+            try:
+                sb.driver.switch_to.default_content()
+            except Exception:
+                pass
+
+    print(f"  🖱️ CDP 点击 Turnstile ({x:.0f}, {y:.0f})")
+    try:
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": x - 40, "y": y - 20,
+            "button": "none", "buttons": 0,
+        })
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": x, "y": y,
+            "button": "none", "buttons": 0,
+        })
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": x, "y": y,
+            "button": "left", "buttons": 1, "clickCount": 1,
+        })
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": x, "y": y,
+            "button": "left", "buttons": 0, "clickCount": 1,
+        })
+        return True
+    except Exception as e:
+        print(f"  ⚠️ CDP 点击异常: {e}")
+        return False
+
+#  人机验证处理（CDP 视口坐标点击）
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     time.sleep(2)
@@ -258,19 +352,14 @@ def handle_turnstile(sb) -> bool:
         except Exception: pass
         time.sleep(0.5)
 
-    # 使用 SeleniumBase 内置 uc_gui_click_captcha 处理 Turnstile
-    # 该方法自动完成：检测验证码类型 → 定位 iframe → 计算坐标 → PyAutoGUI 平滑点击
+    # 用 CDP 在视口坐标点击复选框：Xvfb 下 PyAutoGUI 的屏幕坐标与窗口焦点均不可靠
     for attempt in range(6):
         if sb.execute_script(_SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
-        print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
-        _activate_window()  # Xvfb 下 switch_to_window 不等于 X11 焦点，点击前须激活窗口
-        try:
-            sb.uc_gui_click_captcha()
-        except Exception as e:
-            print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
+        print(f"🖱️ 第 {attempt + 1} 次 CDP 点击 Turnstile...")
+        _cdp_click_turnstile(sb)
 
         # 等待验证结果（最多 8 秒）
         for _ in range(16):
