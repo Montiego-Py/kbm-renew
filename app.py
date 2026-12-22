@@ -366,16 +366,7 @@ def _cdp_find_widget(sb):
             src = dict(zip(attrs[::2], attrs[1::2])).get("src", "")
             if "challenge" not in src and "turnstile" not in src:
                 continue
-            obj = sb.execute_cdp_cmd("DOM.resolveNode", {"nodeId": nid})
-            oid = obj.get("object", {}).get("objectId")
-            if not oid:
-                continue
-            r = sb.execute_cdp_cmd("Runtime.callFunctionOn", {
-                "objectId": oid,
-                "functionDeclaration": "function(){var r=this.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};}",
-                "returnByValue": True,
-            })
-            val = r.get("result", {}).get("value")
+            val = _cdp_node_rect(sb, nid)
             if val and val.get("w", 0) >= 180 and 40 <= val.get("h", 0) <= 120:
                 val["src"] = src[:80]
                 val["via"] = "cdp-iframe"
@@ -384,14 +375,67 @@ def _cdp_find_widget(sb):
         print(f"  ⚠️ CDP DOM 穿透定位异常: {e}")
     return None
 
+def _cdp_node_rect(sb, node_id):
+    obj = sb.execute_cdp_cmd("DOM.resolveNode", {"nodeId": node_id})
+    oid = obj.get("object", {}).get("objectId")
+    if not oid:
+        return None
+    r = sb.execute_cdp_cmd("Runtime.callFunctionOn", {
+        "objectId": oid,
+        "functionDeclaration": "function(){var r=this.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};}",
+        "returnByValue": True,
+    })
+    return r.get("result", {}).get("value")
+
+def _find_cf_frame(tree):
+    frame = tree.get("frame", {})
+    url = frame.get("url", "")
+    if "challenges.cloudflare.com" in url or "challenge-platform" in url:
+        return frame.get("id")
+    for child in tree.get("childFrames", []):
+        fid = _find_cf_frame(child)
+        if fid:
+            return fid
+    return None
+
+def _cdp_checkbox_rect(sb):
+    """在 Turnstile iframe 上下文内查找复选框，返回相对于 iframe 视口的 rect。"""
+    try:
+        sb.execute_cdp_cmd("DOM.enable", {})
+        tree = sb.execute_cdp_cmd("Page.getFrameTree", {})
+        fid = _find_cf_frame(tree.get("frameTree", {}))
+        if not fid:
+            return None
+        doc = sb.execute_cdp_cmd("DOM.getDocument", {
+            "frameId": fid, "depth": -1, "pierce": True,
+        })
+        root = doc["root"]["nodeId"]
+        for sel in ('input[type="checkbox"]', '[role="checkbox"]', '.cb', '#checkbox', 'span'):
+            res = sb.execute_cdp_cmd("DOM.querySelectorAll", {
+                "nodeId": root, "selector": sel, "pierce": True,
+            })
+            for nid in res.get("nodeIds", [])[:5]:
+                r = _cdp_node_rect(sb, nid)
+                if r and 8 <= r["w"] <= 60 and 8 <= r["h"] <= 60:
+                    return r
+    except Exception as e:
+        print(f"  ⚠️ iframe 内复选框定位异常: {e}")
+    return None
+
 def _cdp_click_turnstile(sb) -> bool:
     rect = _cdp_find_widget(sb) or _cdp_eval(sb, _TS_RECT_JS)
     if not rect or not rect.get("w") or not rect.get("h"):
         print("  ⚠️ 未定位到 Turnstile widget（iframe 与父容器回退均失败）")
         return False
 
-    x = rect["x"] + min(28, rect["w"] * 0.085)
-    y = rect["y"] + rect["h"] / 2.0
+    cb = _cdp_checkbox_rect(sb)
+    if cb:
+        x = rect["x"] + cb["x"] + cb["w"] / 2.0
+        y = rect["y"] + cb["y"] + cb["h"] / 2.0
+        print(f"  🎯 iframe 内复选框: {cb}")
+    else:
+        x = rect["x"] + min(28, rect["w"] * 0.085)
+        y = rect["y"] + rect["h"] / 2.0
     print(f"  🖱️ CDP 点击 Turnstile ({x:.0f}, {y:.0f}) widget={rect['w']:.0f}x{rect['h']:.0f} via={rect.get('via', '-')}")
     print(f"  🎯 命中元素: {_cdp_hit_test(sb, x, y)}")
     try:
