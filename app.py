@@ -331,6 +331,24 @@ def _cdp_eval(sb, expression):
     except Exception:
         return None
 
+def _cdp_hit_test(sb, x, y):
+    """返回 (x, y) 处命中的 DOM 元素，用于确认点击目标是否为复选框。"""
+    try:
+        res = sb.execute_cdp_cmd("DOM.getNodeForLocation", {
+            "x": int(x), "y": int(y),
+            "includeUserAgentShadowDOM": True,
+        })
+        nid = res.get("nodeId")
+        if not nid:
+            return None
+        d = sb.execute_cdp_cmd("DOM.describeNode", {"nodeId": nid})
+        node = d.get("node", {})
+        attrs = node.get("attributes", [])
+        cls = dict(zip(attrs[::2], attrs[1::2])).get("class", "")
+        return f"{node.get('nodeName')} class={cls!r} shadowDepth={node.get('shadowRootDepth', 0)}"
+    except Exception as e:
+        return f"err: {e}"
+
 def _cdp_click_turnstile(sb) -> bool:
     rect = _cdp_eval(sb, _TS_RECT_JS)
     if not rect or not rect.get("w") or not rect.get("h"):
@@ -340,6 +358,7 @@ def _cdp_click_turnstile(sb) -> bool:
     x = rect["x"] + min(28, rect["w"] * 0.085)
     y = rect["y"] + rect["h"] / 2.0
     print(f"  🖱️ CDP 点击 Turnstile ({x:.0f}, {y:.0f}) widget={rect['w']:.0f}x{rect['h']:.0f} via={rect.get('via', '-')}")
+    print(f"  🎯 命中元素: {_cdp_hit_test(sb, x, y)}")
     try:
         sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
             "type": "mouseMoved", "x": x - 40, "y": y - 20,
@@ -365,7 +384,7 @@ def _cdp_click_turnstile(sb) -> bool:
 #  人机验证处理（CDP 视口坐标点击）
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
-    print(f"  🧪 CDP eval 探针: {_cdp_eval(sb, 'return 1+1')}")
+    print(f"  🧪 CDP eval 探针: {_cdp_eval(sb, '1+1')}")
     time.sleep(2)
 
     # 检查是否已静默通过
