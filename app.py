@@ -241,7 +241,8 @@ def js_fill_input(sb, selector: str, text: str):
 def _click_turnstile(sb) -> bool:
     """用视口坐标点击 Turnstile 复选框（内置浏览器实测 widget 左上角 +25,+35 可过盾）。
     与 Playwright cua.click 同一机制：CDP Input.dispatchMouseEvent 直接传视口坐标，
-    不走 xdotool 的屏幕坐标/框架高换算。点击后不做任何 frame 切换以免破坏连接。"""
+    不走 xdotool 的屏幕坐标/框架高换算。UC 模式下经 webdriver 发 CDP 输入事件会
+    静默断连，点击后需重连恢复会话。"""
     rect = sb.execute_script(_TS_RECT_JS)
     if not rect or not rect.get("w"):
         print("  ⚠️ 未定位到 .cf-turnstile widget")
@@ -266,10 +267,25 @@ def _click_turnstile(sb) -> bool:
             "type": "mouseReleased", "x": vx, "y": vy,
             "button": "left", "clickCount": 1,
         })
-        return True
     except Exception as e:
         print(f"  ⚠️ CDP 点击异常: {e}")
         return False
+
+    # UC 模式下经 webdriver 发 CDP 输入事件会静默断连（execute_script 返回 None），
+    # 判断到断连后重连恢复会话，后续才能读到 token 判断结果
+    time.sleep(1)
+    try:
+        probe = sb.execute_script(_TOKEN_JS)
+    except Exception:
+        probe = None
+    if probe is None:
+        print("  🔌 检测到断连，重连恢复会话...")
+        try:
+            sb.reconnect()
+            time.sleep(1)
+        except Exception as e:
+            print(f"  ⚠️ 重连异常: {e}")
+    return True
 
 
 def handle_turnstile(sb) -> bool:
