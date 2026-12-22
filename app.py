@@ -251,6 +251,35 @@ _TRACE_CLEAR_JS = "window.__clickTrace = []"
 _TRACE_READ_JS = "window.__clickTrace && window.__clickTrace.slice(-1)[0]"
 
 
+def _ts_frame_state(sb):
+    """切入 Turnstile iframe 读内部文本，区分「没点中」与「CF 已拒绝」。"""
+    state = {"frames": [], "text": "", "err": ""}
+    try:
+        frames = sb.find_elements("iframe")
+        for f in frames[:8]:
+            state["frames"].append((f.get_attribute("src") or "")[:70])
+        target = None
+        for f in frames:
+            src = f.get_attribute("src") or ""
+            if "challenges.cloudflare.com" in src or "turnstile" in src:
+                target = f
+                break
+        if target is None:
+            state["err"] = "no-turnstile-iframe"
+            return state
+        sb.switch_to_frame(target)
+        state["text"] = (sb.execute_script(
+            "document.body ? document.body.innerText.slice(0,300) : ''") or "")
+    except Exception as e:
+        state["err"] = str(e)[:120]
+    finally:
+        try:
+            sb.switch_to.default_content()
+        except Exception:
+            pass
+    return state
+
+
 def _activate_chrome_window():
     """Xvfb 下先显式激活 Chrome，否则 pyautogui 点击可能落到别的窗口。"""
     for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
@@ -284,9 +313,14 @@ def _click_turnstile_flexible(sb) -> bool:
     sb.execute_script(_TRACE_CLEAR_JS)
     _activate_chrome_window()
     try:
-        sb.uc_gui_click_x_y(x, y)
+        # 沿用本仓库历史验证过的 xdotool 真实输入，避免 pyautogui 在 Xvfb 下坐标失效
+        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)],
+                       timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"],
+                       timeout=2, stderr=subprocess.DEVNULL)
     except Exception as e:
-        print(f"  ⚠️ uc_gui_click_x_y 异常: {e}")
+        print(f"  ⚠️ xdotool 点击异常: {e}")
         return False
 
     trace = None
@@ -295,7 +329,8 @@ def _click_turnstile_flexible(sb) -> bool:
         trace = sb.execute_script(_TRACE_READ_JS)
         if trace:
             break
-    print(f"  🎯 实际落点(视口): {trace} tokenLen={sb.execute_script(_TOKEN_JS)}")
+    print(f"  🎯 父页面落点: {trace} (跨域 iframe 内点击时预期为 None)")
+    print(f"  🔎 iframe 状态: {_ts_frame_state(sb)} tokenLen={sb.execute_script(_TOKEN_JS)}")
     return True
 
 
