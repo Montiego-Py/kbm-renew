@@ -373,22 +373,37 @@ def _click_turnstile(sb) -> bool:
     vy = rect["y"] + rect["h"] * 0.49
 
     origin = _chrome_window_origin()
-    wi = _cdp_eval(sb, _WININFO_JS) or {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
     if origin:
-        # 窗口内容区起点 = 窗口左上角 + 标题栏；outerHeight-innerHeight 是含地址栏的框架高度
+        # 窗口几何左上角 + 视口坐标；实际落点由 __clickTrace 校验
         ax = int(origin[0] + vx)
-        ay = int(origin[1] + (wi["oh"] - wi["ih"]) + vy)
+        ay = int(origin[1] + vy)
     else:
+        wi = _cdp_eval(sb, _WININFO_JS) or {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
         ax = int(vx + wi["sx"])
-        ay = int(vy + wi["sy"] + (wi["oh"] - wi["ih"]))
+        ay = int(vy + wi["sy"])
     print(f"  🖱️ xdotool 点击 Turnstile ({ax}, {ay}) viewport=({vx:.0f},{vy:.0f}) via={rect.get('via', '-')}")
     _xdotool_click(ax, ay)
+    time.sleep(0.4)
+    trace = _cdp_eval(sb, "window.__clickTrace && window.__clickTrace.slice(-1)[0]")
+    print(f"  🎯 实际落点(clientX/Y): {trace}")
     return True
 
 #  人机验证处理（xdotool 真实输入点击）
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     time.sleep(2)
+
+    # 注入点击监听，记录 xdotool 点击实际落在视口的哪个坐标
+    _cdp_eval(sb, """
+    (function(){
+        if (window.__traceReady) return;
+        window.__traceReady = true;
+        window.__clickTrace = [];
+        document.addEventListener('mousedown', function(e){
+            window.__clickTrace.push({x: Math.round(e.clientX), y: Math.round(e.clientY)});
+        }, true);
+    })()
+    """)
 
     # 检查是否已静默通过
     if _cdp_eval(sb, _SOLVED_JS):
