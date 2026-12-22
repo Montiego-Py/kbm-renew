@@ -318,8 +318,21 @@ def _activate_window():
 #         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
 
 #  CDP 点击 Turnstile：按视口坐标派发输入事件，不依赖屏幕坐标与窗口焦点
+def _cdp_eval(sb, expression):
+    """经 CDP Runtime.evaluate 取 JS 结果，避免 execute_script 在 CDP 点击后失效。"""
+    try:
+        res = sb.execute_cdp_cmd("Runtime.evaluate", {
+            "expression": expression,
+            "returnByValue": True,
+        })
+        if res.get("exceptionDetails"):
+            return None
+        return res.get("result", {}).get("value")
+    except Exception:
+        return None
+
 def _cdp_click_turnstile(sb) -> bool:
-    rect = sb.execute_script(_TS_RECT_JS)
+    rect = _cdp_eval(sb, _TS_RECT_JS)
     if not rect or not rect.get("w") or not rect.get("h"):
         print("  ⚠️ 未定位到 Turnstile widget（iframe 与父容器回退均失败）")
         return False
@@ -352,10 +365,11 @@ def _cdp_click_turnstile(sb) -> bool:
 #  人机验证处理（CDP 视口坐标点击）
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
+    print(f"  🧪 CDP eval 探针: {_cdp_eval(sb, 'return 1+1')}")
     time.sleep(2)
 
     # 检查是否已静默通过
-    if sb.execute_script(_SOLVED_JS):
+    if _cdp_eval(sb, _SOLVED_JS):
         print("✅ 已静默通过")
         return True
 
@@ -367,7 +381,7 @@ def handle_turnstile(sb) -> bool:
 
     # 用 CDP 在视口坐标点击复选框：Xvfb 下 PyAutoGUI 的屏幕坐标与窗口焦点均不可靠
     for attempt in range(6):
-        if sb.execute_script(_SOLVED_JS):
+        if _cdp_eval(sb, _SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
@@ -377,13 +391,13 @@ def handle_turnstile(sb) -> bool:
         # 等待验证结果（最多 8 秒）
         for _ in range(16):
             time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
+            if _cdp_eval(sb, _SOLVED_JS):
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
 
         # 记录点击后的即时状态，区分「未点中」与「点了但被拒/页面跳转」
         try:
-            d = sb.execute_script(_SIMPLE_DIAG_JS)
+            d = _cdp_eval(sb, _SIMPLE_DIAG_JS)
             print(f"  🔎 第 {attempt + 1} 次后: url={sb.get_current_url()} diag={d}")
         except Exception as e:
             print(f"  🔎 第 {attempt + 1} 次后诊断异常: {e} url={sb.get_current_url()}")
@@ -392,7 +406,7 @@ def handle_turnstile(sb) -> bool:
 
     print("  ❌ Turnstile 6 次均失败")
     try:
-        print(f"  🔎 诊断信息: {sb.execute_script(_DIAG_JS)}")
+        print(f"  🔎 诊断信息: {_cdp_eval(sb, _DIAG_JS)}")
     except Exception as e:
         print(f"  🔎 诊断信息获取失败: {e}")
     cur_url = sb.get_current_url().split('?')[0].lower()
