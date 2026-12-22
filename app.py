@@ -251,6 +251,27 @@ _TRACE_CLEAR_JS = "window.__clickTrace = []"
 _TRACE_READ_JS = "window.__clickTrace && window.__clickTrace.slice(-1)[0]"
 
 
+def _ensure_connected(sb):
+    """UC 模式下 CDP 点击常使 driver 断连，execute_script 会静默返回 None。"""
+    try:
+        if not sb.is_connected():
+            sb.reconnect()
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _safe_eval(sb, expr, default=None):
+    """读页面状态前先确保连接，避免把断连误判成「元素不存在」。"""
+    _ensure_connected(sb)
+    try:
+        val = sb.execute_script(expr)
+    except Exception:
+        return default
+    return default if val is None else val
+
+
 def _ts_frame_state(sb):
     """切入 Turnstile iframe 读内部文本，区分「没点中」与「CF 已拒绝」。"""
     state = {"frames": [], "text": "", "err": ""}
@@ -298,13 +319,13 @@ def _activate_chrome_window():
 
 def _click_turnstile_cdp(sb) -> bool:
     """用 CDP 在视口坐标派发可信鼠标事件，绕开 Xvfb 屏幕坐标换算。"""
-    rect = sb.execute_script(_TS_RECT_JS)
+    rect = _safe_eval(sb, _TS_RECT_JS)
     if not rect or not rect.get("w"):
-        print("  ⚠️ 未定位到 .cf-turnstile widget")
+        print("  ⚠️ 未定位到 .cf-turnstile widget (连接状态异常)")
         return False
     x = rect["x"] + 24
     y = rect["y"] + 35
-    print(f"  🖱️ CDP 点击 viewport=({x:.0f},{y:.0f})")
+    print(f"  🖱️ CDP 点击 viewport=({x:.0f},{y:.0f}) connected={sb.is_connected()}")
     try:
         sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
             "type": "mouseMoved", "x": x, "y": y,
@@ -319,7 +340,10 @@ def _click_turnstile_cdp(sb) -> bool:
             "type": "mouseReleased", "x": x, "y": y,
             "button": "left", "clickCount": 1,
         })
-        print(f"  🔎 iframe 状态: {_ts_frame_state(sb)} tokenLen={sb.execute_script(_TOKEN_JS)}")
+        # CDP 点击后会断连，需重连后再读状态；等待时保持连接
+        time.sleep(1)
+        _ensure_connected(sb)
+        print(f"  🔎 iframe 状态: {_ts_frame_state(sb)} tokenLen={_safe_eval(sb, _TOKEN_JS)}")
         return True
     except Exception as e:
         print(f"  ⚠️ CDP 点击异常: {e}")
@@ -369,7 +393,7 @@ def handle_turnstile(sb) -> bool:
     time.sleep(2)
 
     # 检查是否已静默通过
-    if sb.execute_script(_SOLVED_JS):
+    if _safe_eval(sb, _SOLVED_JS):
         print("✅ 已静默通过")
         return True
 
@@ -383,11 +407,11 @@ def handle_turnstile(sb) -> bool:
     try: sb.execute_script(_TRACE_INIT_JS)
     except Exception: pass
 
-    print(f"  🔎 诊断: tokenLen={sb.execute_script(_TOKEN_JS)} "
-          f"widget={sb.execute_script(_TS_RECT_JS)} url={sb.get_current_url()}")
+    print(f"  🔎 诊断: tokenLen={_safe_eval(sb, _TOKEN_JS)} "
+          f"widget={_safe_eval(sb, _TS_RECT_JS)} url={sb.get_current_url()}")
 
     for attempt in range(6):
-        if sb.execute_script(_SOLVED_JS):
+        if _safe_eval(sb, _SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
@@ -411,11 +435,11 @@ def handle_turnstile(sb) -> bool:
         # 等待验证结果（最多 8 秒）
         for _ in range(16):
             time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
+            if _safe_eval(sb, _SOLVED_JS):
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
 
-        print(f"  🔎 第 {attempt + 1} 次后: tokenLen={sb.execute_script(_TOKEN_JS)} "
+        print(f"  🔎 第 {attempt + 1} 次后: tokenLen={_safe_eval(sb, _TOKEN_JS)} "
               f"url={sb.get_current_url()}")
         print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
 
