@@ -374,18 +374,28 @@ def _click_turnstile(sb) -> bool:
 
     origin = _chrome_window_origin()
     if origin:
-        # 窗口几何左上角 + 视口坐标；实际落点由 __clickTrace 校验
-        ax = int(origin[0] + vx)
-        ay = int(origin[1] + vy)
+        base_x = origin[0] + vx
+        base_y = origin[1] + vy
     else:
         wi = _cdp_eval(sb, _WININFO_JS) or {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
-        ax = int(vx + wi["sx"])
-        ay = int(vy + wi["sy"])
-    print(f"  🖱️ xdotool 点击 Turnstile ({ax}, {ay}) viewport=({vx:.0f},{vy:.0f}) via={rect.get('via', '-')}")
+        base_x = vx + wi["sx"]
+        base_y = vy + wi["sy"]
+
+    # 用实测落点校准屏幕坐标与视口坐标的偏差（Xvfb 下框架高度换算不可靠）
+    off_x, off_y = getattr(_click_turnstile, "_offset", (0, 0))
+    ax = int(base_x + off_x)
+    ay = int(base_y + off_y)
+    print(f"  🖱️ xdotool 点击 Turnstile ({ax}, {ay}) viewport=({vx:.0f},{vy:.0f}) offset=({off_x},{off_y}) via={rect.get('via', '-')}")
     _xdotool_click(ax, ay)
     time.sleep(0.4)
     trace = _cdp_eval(sb, "window.__clickTrace && window.__clickTrace.slice(-1)[0]")
     print(f"  🎯 实际落点(clientX/Y): {trace}")
+    if trace:
+        dx = int(vx - trace["x"])
+        dy = int(vy - trace["y"])
+        if (dx, dy) != (off_x, off_y):
+            _click_turnstile._offset = (dx, dy)
+            print(f"  🔧 校准偏移 dx={dx} dy={dy}")
     return True
 
 #  人机验证处理（xdotool 真实输入点击）
