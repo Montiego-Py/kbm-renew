@@ -382,13 +382,23 @@ def _click_turnstile(sb) -> bool:
         base_y = vy + wi["sy"]
 
     # 用实测落点校准屏幕坐标与视口坐标的偏差（Xvfb 下框架高度换算不可靠）
-    off_x, off_y = getattr(_click_turnstile, "_offset", (0, 0))
+    # 已知 Xvfb 框架高约 143px，作为初值；再由落点追踪动态修正
+    off_x, off_y = getattr(_click_turnstile, "_offset", (0, 143))
     ax = int(base_x + off_x)
     ay = int(base_y + off_y)
+
+    # 清空 trace 并等待生效，确保下面读到的是本次点击落点
+    _cdp_eval(sb, "window.__clickTrace = []")
+    time.sleep(0.1)
     print(f"  🖱️ xdotool 点击 Turnstile ({ax}, {ay}) viewport=({vx:.0f},{vy:.0f}) offset=({off_x},{off_y}) via={rect.get('via', '-')}")
     _xdotool_click(ax, ay)
-    time.sleep(0.4)
-    trace = _cdp_eval(sb, "window.__clickTrace && window.__clickTrace.slice(-1)[0]")
+
+    trace = None
+    for _ in range(6):
+        time.sleep(0.2)
+        trace = _cdp_eval(sb, "window.__clickTrace && window.__clickTrace.slice(-1)[0]")
+        if trace:
+            break
     print(f"  🎯 实际落点(clientX/Y): {trace}")
     if trace:
         dx = int(vx - trace["x"])
