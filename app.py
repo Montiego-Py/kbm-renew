@@ -198,6 +198,18 @@ _TS_RECT_JS = """
 })()
 """
 
+_SIMPLE_DIAG_JS = """
+(function(){
+    var i = document.querySelector('input[name="cf-turnstile-response"]');
+    return {
+        tokenLen: i && i.value ? i.value.length : 0,
+        title: document.title,
+        url: location.href,
+        bodyLen: document.body ? document.body.innerText.length : 0
+    };
+})()
+"""
+
 _WININFO_JS = """
 (function(){
     return {
@@ -369,6 +381,13 @@ def handle_turnstile(sb) -> bool:
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
 
+        # 记录点击后的即时状态，区分「未点中」与「点了但被拒/页面跳转」
+        try:
+            d = sb.execute_script(_SIMPLE_DIAG_JS)
+            print(f"  🔎 第 {attempt + 1} 次后: url={sb.get_current_url()} diag={d}")
+        except Exception as e:
+            print(f"  🔎 第 {attempt + 1} 次后诊断异常: {e} url={sb.get_current_url()}")
+
         print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
 
     print("  ❌ Turnstile 6 次均失败")
@@ -376,6 +395,10 @@ def handle_turnstile(sb) -> bool:
         print(f"  🔎 诊断信息: {sb.execute_script(_DIAG_JS)}")
     except Exception as e:
         print(f"  🔎 诊断信息获取失败: {e}")
+    cur_url = sb.get_current_url().split('?')[0].lower()
+    if cur_url.startswith(f"{BASE_URL}/dashboard") or "Dashboard | KataBump" in (sb.get_title() or "").lower():
+        print("✅ Turnstile 实际已通过（页面已跳转至 dashboard）")
+        return True
     return False
 
 #  账户登录
