@@ -210,6 +210,32 @@ _SIMPLE_DIAG_JS = """
 })()
 """
 
+_FRAMES_JS = """
+(function(){
+    var out = [];
+    for (var k = 0; k < window.frames.length; k++) {
+        try {
+            var w = window.frames[k];
+            var cb = w.document.querySelector('input[type="checkbox"], [role="checkbox"], .cb');
+            var info = {idx: k, url: (w.location && w.location.href || '').slice(0, 60), hasCb: !!cb};
+            if (cb) {
+                var r = cb.getBoundingClientRect();
+                info.cb = {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)};
+            }
+            var fe = w.frameElement;
+            if (fe) {
+                var br = fe.getBoundingClientRect();
+                info.frame = {x: Math.round(br.x), y: Math.round(br.y), w: Math.round(br.width), h: Math.round(br.height)};
+            }
+            out.push(info);
+        } catch (e) {
+            out.push({idx: k, err: String(e).slice(0, 60)});
+        }
+    }
+    return out;
+})()
+"""
+
 _WININFO_JS = """
 (function(){
     return {
@@ -387,53 +413,23 @@ def _cdp_node_rect(sb, node_id):
     })
     return r.get("result", {}).get("value")
 
-def _all_child_frames(tree):
-    frames = []
-    for child in tree.get("childFrames", []):
-        frames.append(child["frame"])
-        frames.extend(_all_child_frames(child))
-    return frames
-
-def _cdp_checkbox_rect(sb):
-    """遍历所有子 frame 查找 Turnstile 复选框，返回相对于 iframe 视口的 rect。"""
-    try:
-        sb.execute_cdp_cmd("DOM.enable", {})
-        tree = sb.execute_cdp_cmd("Page.getFrameTree", {})
-        frames = _all_child_frames(tree.get("frameTree", {}))
-        print(f"  🧩 子 frame: {[(f.get('id'), (f.get('url') or '')[:60]) for f in frames]}")
-        for f in frames:
-            doc = sb.execute_cdp_cmd("DOM.getDocument", {
-                "frameId": f["id"], "depth": -1, "pierce": True,
-            })
-            root = doc["root"]["nodeId"]
-            for sel in ('input[type="checkbox"]', '[role="checkbox"]', '.cb', '#checkbox', 'span'):
-                res = sb.execute_cdp_cmd("DOM.querySelectorAll", {
-                    "nodeId": root, "selector": sel, "pierce": True,
-                })
-                for nid in res.get("nodeIds", [])[:5]:
-                    r = _cdp_node_rect(sb, nid)
-                    if r and 8 <= r["w"] <= 60 and 8 <= r["h"] <= 60:
-                        return r
-    except Exception as e:
-        print(f"  ⚠️ iframe 内复选框定位异常: {e}")
-    return None
-
 def _cdp_click_turnstile(sb) -> bool:
     rect = _cdp_find_widget(sb) or _cdp_eval(sb, _TS_RECT_JS)
     if not rect or not rect.get("w") or not rect.get("h"):
         print("  ⚠️ 未定位到 Turnstile widget（iframe 与父容器回退均失败）")
         return False
 
-    cb = _cdp_checkbox_rect(sb)
-    if cb:
-        x = cb["x"] + cb["w"] / 2.0
-        y = cb["y"] + cb["h"] / 2.0
-        cb_abs = (rect["x"] - 30 <= cb["x"] <= rect["x"] + rect["w"] + 30
-                  and rect["y"] - 30 <= cb["y"] <= rect["y"] + rect["h"] + 30)
-        if not cb_abs:
-            x += rect["x"]
-            y += rect["y"]
-        print(f"  🎯 iframe 内复选框: {cb} abs={cb_abs}")
+    frames = _cdp_eval(sb, _FRAMES_JS) or []
+    print(f"  🧩 frames 诊断: {frames}")
+    cb, frame = None, None
+    for info in frames:
+        if info.get("hasCb") and info.get("frame"):
+            cb, frame = info["cb"], info["frame"]
+            break
+    if cb and frame:
+        x = frame["x"] + cb["x"] + cb["w"] / 2.0
+        y = frame["y"] + cb["y"] + cb["h"] / 2.0
+        print(f"  🎯 frame 内复选框: cb={cb} frame={frame}")
     else:
         x = rect["x"] + min(28, rect["w"] * 0.085)
         y = rect["y"] + rect["h"] / 2.0
