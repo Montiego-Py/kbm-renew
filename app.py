@@ -3,6 +3,7 @@
 
 import os
 import time
+import subprocess
 import requests
 from seleniumbase import SB
 
@@ -237,26 +238,65 @@ def js_fill_input(sb, selector: str, text: str):
     }})()
     """)
 
-#  人机验证处理（flexible 布局按实际 widget rect 定位复选框）
+#  人机验证处理（按 widget 实际 rect 定位复选框）
+_TRACE_INIT_JS = """
+(function(){
+    window.__clickTrace = [];
+    document.addEventListener('mousedown', function(e){
+        window.__clickTrace.push({x: Math.round(e.clientX), y: Math.round(e.clientY)});
+    }, true);
+})()
+"""
+_TRACE_CLEAR_JS = "window.__clickTrace = []"
+_TRACE_READ_JS = "window.__clickTrace && window.__clickTrace.slice(-1)[0]"
+
+
+def _activate_chrome_window():
+    """Xvfb 下先显式激活 Chrome，否则 pyautogui 点击可能落到别的窗口。"""
+    for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
+        try:
+            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
+                               capture_output=True, text=True, timeout=3)
+            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+            if wids:
+                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]],
+                               timeout=3, stderr=subprocess.DEVNULL)
+                time.sleep(0.2)
+                return
+        except Exception:
+            pass
+
+
 def _click_turnstile_flexible(sb) -> bool:
-    """data-size="flexible" 下复选框中心在 widget 左上角约 (+18,+32)；
-    SeleniumBase 内置方法固定用 +28，会打到复选框右边缘导致漏点。"""
+    """按 widget 实际 rect 换算屏幕坐标；标准 306x71 下复选框中心约 (+24,+35)。"""
     rect = sb.execute_script(_TS_RECT_JS)
     if not rect or not rect.get("w"):
         print("  ⚠️ 未定位到 .cf-turnstile widget")
         return False
 
     wr = sb.get_window_rect()
-    x = wr["x"] + rect["x"] + 18
-    y = (wr["y"] + wr["height"]) - rect["ih"] + rect["y"] - rect["sy"] + 32
-    print(f"  🖱️ flexible 点击: widget=({rect['x']:.0f},{rect['y']:.0f}) "
-          f"size={rect['w']:.0f}x{rect['h']:.0f} screen=({x:.0f},{y:.0f})")
+    x = wr["x"] + rect["x"] + 24
+    y = (wr["y"] + wr["height"]) - rect["ih"] + rect["y"] - rect["sy"] + 35
+    print(f"  🖱️ 点击: widget=({rect['x']:.0f},{rect['y']:.0f}) "
+          f"size={rect['w']:.0f}x{rect['h']:.0f} screen=({x:.0f},{y:.0f}) "
+          f"expect viewport=({rect['x'] + 24:.0f},{rect['y'] + 35:.0f})")
+
+    sb.execute_script(_TRACE_CLEAR_JS)
+    _activate_chrome_window()
     try:
         sb.uc_gui_click_x_y(x, y)
-        return True
     except Exception as e:
         print(f"  ⚠️ uc_gui_click_x_y 异常: {e}")
         return False
+
+    trace = None
+    for _ in range(5):
+        time.sleep(0.15)
+        trace = sb.execute_script(_TRACE_READ_JS)
+        if trace:
+            break
+    print(f"  🎯 实际落点(视口): {trace} tokenLen={sb.execute_script(_TOKEN_JS)}")
+    return True
 
 
 def handle_turnstile(sb) -> bool:
@@ -273,6 +313,10 @@ def handle_turnstile(sb) -> bool:
         try: sb.execute_script(_EXPAND_JS)
         except Exception: pass
         time.sleep(0.5)
+
+    # 注入点击监听，验证坐标换算是否真的落到页面上
+    try: sb.execute_script(_TRACE_INIT_JS)
+    except Exception: pass
 
     print(f"  🔎 诊断: tokenLen={sb.execute_script(_TOKEN_JS)} "
           f"widget={sb.execute_script(_TS_RECT_JS)} url={sb.get_current_url()}")
