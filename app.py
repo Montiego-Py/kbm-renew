@@ -296,6 +296,36 @@ def _activate_chrome_window():
             pass
 
 
+def _click_turnstile_cdp(sb) -> bool:
+    """用 CDP 在视口坐标派发可信鼠标事件，绕开 Xvfb 屏幕坐标换算。"""
+    rect = sb.execute_script(_TS_RECT_JS)
+    if not rect or not rect.get("w"):
+        print("  ⚠️ 未定位到 .cf-turnstile widget")
+        return False
+    x = rect["x"] + 24
+    y = rect["y"] + 35
+    print(f"  🖱️ CDP 点击 viewport=({x:.0f},{y:.0f})")
+    try:
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": x, "y": y,
+        })
+        time.sleep(0.1)
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": x, "y": y,
+            "button": "left", "clickCount": 1,
+        })
+        time.sleep(0.05)
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": x, "y": y,
+            "button": "left", "clickCount": 1,
+        })
+        print(f"  🔎 iframe 状态: {_ts_frame_state(sb)} tokenLen={sb.execute_script(_TOKEN_JS)}")
+        return True
+    except Exception as e:
+        print(f"  ⚠️ CDP 点击异常: {e}")
+        return False
+
+
 def _click_turnstile_flexible(sb) -> bool:
     """按 widget 实际 rect 换算屏幕坐标；标准 306x71 下复选框中心约 (+24,+35)。"""
     rect = sb.execute_script(_TS_RECT_JS)
@@ -361,9 +391,13 @@ def handle_turnstile(sb) -> bool:
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
-        # 前 3 次用 flexible 校正坐标，后 3 次回退到 SeleniumBase 内置方法
+        # 前 3 次 CDP 视口坐标点击，第 4 次 xdotool，后 2 次内置方法兜底
         if attempt < 3:
-            print(f"🖱️ 第 {attempt + 1} 次点击 Turnstile（flexible 校正）...")
+            print(f"🖱️ 第 {attempt + 1} 次点击 Turnstile（CDP 视口坐标）...")
+            clicked = _click_turnstile_cdp(sb)
+            print(f"  🔎 点击已发出={clicked}")
+        elif attempt == 3:
+            print(f"🖱️ 第 {attempt + 1} 次点击 Turnstile（xdotool 屏幕坐标）...")
             clicked = _click_turnstile_flexible(sb)
             print(f"  🔎 点击已发出={clicked}")
         else:
