@@ -334,13 +334,14 @@ def _cdp_eval(sb, expression):
 def _cdp_hit_test(sb, x, y):
     """返回 (x, y) 处命中的 DOM 元素，用于确认点击目标是否为复选框。"""
     try:
+        sb.execute_cdp_cmd("DOM.enable", {})
         res = sb.execute_cdp_cmd("DOM.getNodeForLocation", {
             "x": int(x), "y": int(y),
             "includeUserAgentShadowDOM": True,
         })
         nid = res.get("nodeId")
         if not nid:
-            return None
+            return f"none(raw={res})"
         d = sb.execute_cdp_cmd("DOM.describeNode", {"nodeId": nid})
         node = d.get("node", {})
         attrs = node.get("attributes", [])
@@ -349,8 +350,42 @@ def _cdp_hit_test(sb, x, y):
     except Exception as e:
         return f"err: {e}"
 
+def _cdp_find_widget(sb):
+    """用 CDP DOM pierce 穿透所有 shadow DOM 定位 Turnstile iframe。"""
+    try:
+        sb.execute_cdp_cmd("DOM.enable", {})
+        doc = sb.execute_cdp_cmd("DOM.getDocument", {"depth": -1, "pierce": True})
+        root = doc["root"]["nodeId"]
+        res = sb.execute_cdp_cmd("DOM.querySelectorAll", {
+            "nodeId": root, "selector": "iframe", "pierce": True,
+        })
+        for nid in res.get("nodeIds", []):
+            d = sb.execute_cdp_cmd("DOM.describeNode", {"nodeId": nid})
+            node = d.get("node", {})
+            attrs = node.get("attributes", [])
+            src = dict(zip(attrs[::2], attrs[1::2])).get("src", "")
+            if "challenge" not in src and "turnstile" not in src:
+                continue
+            obj = sb.execute_cdp_cmd("DOM.resolveNode", {"nodeId": nid})
+            oid = obj.get("object", {}).get("objectId")
+            if not oid:
+                continue
+            r = sb.execute_cdp_cmd("Runtime.callFunctionOn", {
+                "objectId": oid,
+                "functionDeclaration": "function(){var r=this.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};}",
+                "returnByValue": True,
+            })
+            val = r.get("result", {}).get("value")
+            if val and val.get("w", 0) >= 180 and 40 <= val.get("h", 0) <= 120:
+                val["src"] = src[:80]
+                val["via"] = "cdp-iframe"
+                return val
+    except Exception as e:
+        print(f"  ⚠️ CDP DOM 穿透定位异常: {e}")
+    return None
+
 def _cdp_click_turnstile(sb) -> bool:
-    rect = _cdp_eval(sb, _TS_RECT_JS)
+    rect = _cdp_find_widget(sb) or _cdp_eval(sb, _TS_RECT_JS)
     if not rect or not rect.get("w") or not rect.get("h"):
         print("  ⚠️ 未定位到 Turnstile widget（iframe 与父容器回退均失败）")
         return False
