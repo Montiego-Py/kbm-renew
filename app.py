@@ -210,32 +210,6 @@ _SIMPLE_DIAG_JS = """
 })()
 """
 
-_FRAMES_JS = """
-(function(){
-    var out = [];
-    for (var k = 0; k < window.frames.length; k++) {
-        try {
-            var w = window.frames[k];
-            var cb = w.document.querySelector('input[type="checkbox"], [role="checkbox"], .cb');
-            var info = {idx: k, url: (w.location && w.location.href || '').slice(0, 60), hasCb: !!cb};
-            if (cb) {
-                var r = cb.getBoundingClientRect();
-                info.cb = {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)};
-            }
-            var fe = w.frameElement;
-            if (fe) {
-                var br = fe.getBoundingClientRect();
-                info.frame = {x: Math.round(br.x), y: Math.round(br.y), w: Math.round(br.width), h: Math.round(br.height)};
-            }
-            out.push(info);
-        } catch (e) {
-            out.push({idx: k, err: String(e).slice(0, 60)});
-        }
-    }
-    return out;
-})()
-"""
-
 _WININFO_JS = """
 (function(){
     return {
@@ -334,18 +308,17 @@ def _activate_window():
     except Exception:
         pass
 
-# def _xdotool_click(x: int, y: int):
-#     _activate_window()
-#     try:
-#         subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
-#         time.sleep(0.15)
-#         subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
-#     except Exception:
-#         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+def _xdotool_click(x: int, y: int):
+    _activate_window()
+    try:
+        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+    except Exception:
+        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
 
-#  CDP 点击 Turnstile：按视口坐标派发输入事件，不依赖屏幕坐标与窗口焦点
 def _cdp_eval(sb, expression):
-    """经 CDP Runtime.evaluate 取 JS 结果，避免 execute_script 在 CDP 点击后失效。"""
+    """经 CDP Runtime.evaluate 读取页面状态。"""
     try:
         res = sb.execute_cdp_cmd("Runtime.evaluate", {
             "expression": expression,
@@ -357,110 +330,26 @@ def _cdp_eval(sb, expression):
     except Exception:
         return None
 
-def _cdp_hit_test(sb, x, y):
-    """返回 (x, y) 处命中的 DOM 元素，用于确认点击目标是否为复选框。"""
-    try:
-        sb.execute_cdp_cmd("DOM.enable", {})
-        res = sb.execute_cdp_cmd("DOM.getNodeForLocation", {
-            "x": int(x), "y": int(y),
-            "includeUserAgentShadowDOM": True,
-        })
-        nid = res.get("nodeId")
-        if not nid:
-            return f"none(raw={res})"
-        d = sb.execute_cdp_cmd("DOM.describeNode", {"nodeId": nid})
-        node = d.get("node", {})
-        attrs = dict(zip(node.get("attributes", [])[::2], node.get("attributes", [])[1::2]))
-        extra = f" src={attrs.get('src', '')[:80]!r}" if node.get("nodeName") == "IFRAME" else ""
-        return f"{node.get('nodeName')} class={attrs.get('class', '')!r} shadowDepth={node.get('shadowRootDepth', 0)}{extra}"
-    except Exception as e:
-        return f"err: {str(e).splitlines()[0]}"
-
-def _cdp_find_widget(sb):
-    """用 CDP DOM pierce 穿透所有 shadow DOM 定位 Turnstile iframe。"""
-    try:
-        sb.execute_cdp_cmd("DOM.enable", {})
-        doc = sb.execute_cdp_cmd("DOM.getDocument", {"depth": -1, "pierce": True})
-        root = doc["root"]["nodeId"]
-        res = sb.execute_cdp_cmd("DOM.querySelectorAll", {
-            "nodeId": root, "selector": "iframe", "pierce": True,
-        })
-        for nid in res.get("nodeIds", []):
-            d = sb.execute_cdp_cmd("DOM.describeNode", {"nodeId": nid})
-            node = d.get("node", {})
-            attrs = node.get("attributes", [])
-            src = dict(zip(attrs[::2], attrs[1::2])).get("src", "")
-            if "challenge" not in src and "turnstile" not in src:
-                continue
-            val = _cdp_node_rect(sb, nid)
-            if val and val.get("w", 0) >= 180 and 40 <= val.get("h", 0) <= 120:
-                val["src"] = src[:80]
-                val["via"] = "cdp-iframe"
-                return val
-    except Exception as e:
-        print(f"  ⚠️ CDP DOM 穿透定位异常: {e}")
-    return None
-
-def _cdp_node_rect(sb, node_id):
-    obj = sb.execute_cdp_cmd("DOM.resolveNode", {"nodeId": node_id})
-    oid = obj.get("object", {}).get("objectId")
-    if not oid:
-        return None
-    r = sb.execute_cdp_cmd("Runtime.callFunctionOn", {
-        "objectId": oid,
-        "functionDeclaration": "function(){var r=this.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};}",
-        "returnByValue": True,
-    })
-    return r.get("result", {}).get("value")
-
-def _cdp_click_turnstile(sb) -> bool:
-    rect = _cdp_find_widget(sb) or _cdp_eval(sb, _TS_RECT_JS)
+def _click_turnstile(sb) -> bool:
+    rect = _cdp_eval(sb, _TS_RECT_JS)
     if not rect or not rect.get("w") or not rect.get("h"):
-        print("  ⚠️ 未定位到 Turnstile widget（iframe 与父容器回退均失败）")
+        print("  ⚠️ 未定位到 Turnstile widget")
         return False
 
-    frames = _cdp_eval(sb, _FRAMES_JS) or []
-    print(f"  🧩 frames 诊断: {frames}")
-    cb, frame = None, None
-    for info in frames:
-        if info.get("hasCb") and info.get("frame"):
-            cb, frame = info["cb"], info["frame"]
-            break
-    if cb and frame:
-        x = frame["x"] + cb["x"] + cb["w"] / 2.0
-        y = frame["y"] + cb["y"] + cb["h"] / 2.0
-        print(f"  🎯 frame 内复选框: cb={cb} frame={frame}")
-    else:
-        x = rect["x"] + min(28, rect["w"] * 0.085)
-        y = rect["y"] + rect["h"] / 2.0
-    print(f"  🖱️ CDP 点击 Turnstile ({x:.0f}, {y:.0f}) widget={rect['w']:.0f}x{rect['h']:.0f} via={rect.get('via', '-')}")
-    print(f"  🎯 命中元素: {_cdp_hit_test(sb, x, y)}")
-    try:
-        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mouseMoved", "x": x - 40, "y": y - 20,
-            "button": "none", "buttons": 0,
-        })
-        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mouseMoved", "x": x, "y": y,
-            "button": "none", "buttons": 0,
-        })
-        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mousePressed", "x": x, "y": y,
-            "button": "left", "buttons": 1, "clickCount": 1,
-        })
-        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mouseReleased", "x": x, "y": y,
-            "button": "left", "buttons": 0, "clickCount": 1,
-        })
-        return True
-    except Exception as e:
-        print(f"  ⚠️ CDP 点击异常: {e}")
-        return False
+    # 复选框中心在 306x71 容器内的约 (+24, +35) 处
+    vx = rect["x"] + min(28, rect["w"] * 0.08)
+    vy = rect["y"] + rect["h"] * 0.49
+    wi = _cdp_eval(sb, _WININFO_JS) or {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
+    bar = wi["oh"] - wi["ih"]  # 浏览器窗口装饰栏高度
+    ax = int(vx + wi["sx"])
+    ay = int(vy + wi["sy"] + bar)
+    print(f"  🖱️ xdotool 点击 Turnstile ({ax}, {ay}) widget={rect['w']:.0f}x{rect['h']:.0f} via={rect.get('via', '-')}")
+    _xdotool_click(ax, ay)
+    return True
 
-#  人机验证处理（CDP 视口坐标点击）
+#  人机验证处理（xdotool 真实输入点击）
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
-    print(f"  🧪 CDP eval 探针: {_cdp_eval(sb, '1+1')}")
     time.sleep(2)
 
     # 检查是否已静默通过
@@ -474,14 +363,14 @@ def handle_turnstile(sb) -> bool:
         except Exception: pass
         time.sleep(0.5)
 
-    # 用 CDP 在视口坐标点击复选框：Xvfb 下 PyAutoGUI 的屏幕坐标与窗口焦点均不可靠
+    # Turnstile iframe 在 closed shadow DOM 内，只能用真实 X11 输入点击
     for attempt in range(6):
         if _cdp_eval(sb, _SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
-        print(f"🖱️ 第 {attempt + 1} 次 CDP 点击 Turnstile...")
-        _cdp_click_turnstile(sb)
+        print(f"🖱️ 第 {attempt + 1} 次 xdotool 点击 Turnstile...")
+        _click_turnstile(sb)
 
         # 等待验证结果（最多 8 秒）
         for _ in range(16):
