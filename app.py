@@ -348,7 +348,7 @@ def _cdp_hit_test(sb, x, y):
         extra = f" src={attrs.get('src', '')[:80]!r}" if node.get("nodeName") == "IFRAME" else ""
         return f"{node.get('nodeName')} class={attrs.get('class', '')!r} shadowDepth={node.get('shadowRootDepth', 0)}{extra}"
     except Exception as e:
-        return f"err: {e}"
+        return f"err: {str(e).splitlines()[0]}"
 
 def _cdp_find_widget(sb):
     """用 CDP DOM pierce 穿透所有 shadow DOM 定位 Turnstile iframe。"""
@@ -426,9 +426,14 @@ def _cdp_click_turnstile(sb) -> bool:
 
     cb = _cdp_checkbox_rect(sb)
     if cb:
-        x = rect["x"] + cb["x"] + cb["w"] / 2.0
-        y = rect["y"] + cb["y"] + cb["h"] / 2.0
-        print(f"  🎯 iframe 内复选框: {cb}")
+        x = cb["x"] + cb["w"] / 2.0
+        y = cb["y"] + cb["h"] / 2.0
+        cb_abs = (rect["x"] - 30 <= cb["x"] <= rect["x"] + rect["w"] + 30
+                  and rect["y"] - 30 <= cb["y"] <= rect["y"] + rect["h"] + 30)
+        if not cb_abs:
+            x += rect["x"]
+            y += rect["y"]
+        print(f"  🎯 iframe 内复选框: {cb} abs={cb_abs}")
     else:
         x = rect["x"] + min(28, rect["w"] * 0.085)
         y = rect["y"] + rect["h"] / 2.0
