@@ -3,7 +3,6 @@
 
 import os
 import time
-import subprocess
 import requests
 from seleniumbase import SB
 
@@ -238,100 +237,39 @@ def js_fill_input(sb, selector: str, text: str):
     }})()
     """)
 
-#  人机验证处理（按 widget 实际 rect 定位复选框）
-_TRACE_INIT_JS = """
-(function(){
-    window.__clickTrace = [];
-    document.addEventListener('mousedown', function(e){
-        window.__clickTrace.push({x: Math.round(e.clientX), y: Math.round(e.clientY)});
-    }, true);
-})()
-"""
-_TRACE_CLEAR_JS = "window.__clickTrace = []"
-_TRACE_READ_JS = "window.__clickTrace && window.__clickTrace.slice(-1)[0]"
-
-
-def _ts_frame_state(sb):
-    """切入 Turnstile iframe 读内部文本，区分「没点中」与「CF 已拒绝」。"""
-    state = {"frames": [], "text": "", "err": ""}
-    try:
-        frames = sb.find_elements("iframe")
-        for f in frames[:8]:
-            state["frames"].append((f.get_attribute("src") or "")[:70])
-        target = None
-        for f in frames:
-            src = f.get_attribute("src") or ""
-            if "challenges.cloudflare.com" in src or "turnstile" in src:
-                target = f
-                break
-        if target is None:
-            state["err"] = "no-turnstile-iframe"
-            return state
-        sb.switch_to_frame(target)
-        state["text"] = (sb.execute_script(
-            "document.body ? document.body.innerText.slice(0,300) : ''") or "")
-    except Exception as e:
-        state["err"] = str(e)[:120]
-    finally:
-        try:
-            sb.switch_to.default_content()
-        except Exception:
-            pass
-    return state
-
-
-def _activate_chrome_window():
-    """Xvfb 下先显式激活 Chrome，否则 pyautogui 点击可能落到别的窗口。"""
-    for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
-        try:
-            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
-                               capture_output=True, text=True, timeout=3)
-            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
-            if wids:
-                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]],
-                               timeout=3, stderr=subprocess.DEVNULL)
-                time.sleep(0.2)
-                return
-        except Exception:
-            pass
-
-
-def _click_turnstile_flexible(sb) -> bool:
-    """按 widget 实际 rect 换算屏幕坐标；标准 306x71 下复选框中心约 (+24,+35)。"""
+#  人机验证处理（CDP 视口坐标点击，内置浏览器实测可过盾）
+def _click_turnstile(sb) -> bool:
+    """用视口坐标点击 Turnstile 复选框（内置浏览器实测 widget 左上角 +25,+35 可过盾）。
+    与 Playwright cua.click 同一机制：CDP Input.dispatchMouseEvent 直接传视口坐标，
+    不走 xdotool 的屏幕坐标/框架高换算。点击后不做任何 frame 切换以免破坏连接。"""
     rect = sb.execute_script(_TS_RECT_JS)
     if not rect or not rect.get("w"):
         print("  ⚠️ 未定位到 .cf-turnstile widget")
         return False
 
-    wr = sb.get_window_rect()
-    x = wr["x"] + rect["x"] + 24
-    y = (wr["y"] + wr["height"]) - rect["ih"] + rect["y"] - rect["sy"] + 35
-    print(f"  🖱️ 点击: widget=({rect['x']:.0f},{rect['y']:.0f}) "
-          f"size={rect['w']:.0f}x{rect['h']:.0f} screen=({x:.0f},{y:.0f}) "
-          f"expect viewport=({rect['x'] + 24:.0f},{rect['y'] + 35:.0f})")
-
-    sb.execute_script(_TRACE_CLEAR_JS)
-    _activate_chrome_window()
+    # 内置浏览器实测：widget 左上角偏移 (+25.5, +35.2) 一击即过
+    vx = rect["x"] + 25
+    vy = rect["y"] + 35
+    print(f"  🖱️ CDP 视口坐标点击 ({vx:.0f},{vy:.0f}) "
+          f"widget=({rect['x']:.0f},{rect['y']:.0f}) {rect['w']:.0f}x{rect['h']:.0f}")
     try:
-        # 沿用本仓库历史验证过的 xdotool 真实输入，避免 pyautogui 在 Xvfb 下坐标失效
-        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)],
-                       timeout=3, stderr=subprocess.DEVNULL)
-        time.sleep(0.15)
-        subprocess.run(["xdotool", "click", "1"],
-                       timeout=2, stderr=subprocess.DEVNULL)
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": vx, "y": vy,
+        })
+        time.sleep(0.1)
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": vx, "y": vy,
+            "button": "left", "clickCount": 1,
+        })
+        time.sleep(0.05)
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": vx, "y": vy,
+            "button": "left", "clickCount": 1,
+        })
+        return True
     except Exception as e:
-        print(f"  ⚠️ xdotool 点击异常: {e}")
+        print(f"  ⚠️ CDP 点击异常: {e}")
         return False
-
-    trace = None
-    for _ in range(5):
-        time.sleep(0.15)
-        trace = sb.execute_script(_TRACE_READ_JS)
-        if trace:
-            break
-    print(f"  🎯 父页面落点: {trace} (跨域 iframe 内点击时预期为 None)")
-    print(f"  🔎 iframe 状态: {_ts_frame_state(sb)} tokenLen={sb.execute_script(_TOKEN_JS)}")
-    return True
 
 
 def handle_turnstile(sb) -> bool:
@@ -349,10 +287,6 @@ def handle_turnstile(sb) -> bool:
         except Exception: pass
         time.sleep(0.5)
 
-    # 注入点击监听，验证坐标换算是否真的落到页面上
-    try: sb.execute_script(_TRACE_INIT_JS)
-    except Exception: pass
-
     print(f"  🔎 诊断: tokenLen={sb.execute_script(_TOKEN_JS)} "
           f"widget={sb.execute_script(_TS_RECT_JS)} url={sb.get_current_url()}")
 
@@ -361,10 +295,10 @@ def handle_turnstile(sb) -> bool:
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
-        # 前 4 次 xdotool 真实点击（不断连，坐标可追踪），后 2 次内置方法兜底
-        if attempt < 4:
-            print(f"🖱️ 第 {attempt + 1} 次点击 Turnstile（xdotool 屏幕坐标）...")
-            clicked = _click_turnstile_flexible(sb)
+        # 全部用 CDP 视口坐标点击（内置浏览器实测可过盾），内置方法兜底
+        if attempt < 5:
+            print(f"🖱️ 第 {attempt + 1} 次点击 Turnstile（CDP 视口坐标）...")
+            clicked = _click_turnstile(sb)
             print(f"  🔎 点击已发出={clicked}")
         else:
             print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
