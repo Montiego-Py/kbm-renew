@@ -122,10 +122,14 @@ _SOLVED_JS = """
 _LOCATE_WIDGET_JS = """
     function findFrame(root) {
         var fs = root.querySelectorAll('iframe');
+        var best = null;
         for (var k = 0; k < fs.length; k++) {
+            var b = fs[k].getBoundingClientRect();
+            if (b.width < 180 || b.width > 500 || b.height < 40 || b.height > 120) continue;
             if ((fs[k].src || '').indexOf('challenge') >= 0) return fs[k];
+            if (!best) best = fs[k];
         }
-        if (fs.length) return fs[0];
+        if (best) return best;
         var all = root.querySelectorAll('*');
         for (var n = 0; n < all.length; n++) {
             if (all[n].shadowRoot) {
@@ -139,7 +143,7 @@ _LOCATE_WIDGET_JS = """
         var f = findFrame(document);
         if (f) {
             var b = f.getBoundingClientRect();
-            if (b.width && b.height)
+            if (b.width >= 180 && b.width <= 500 && b.height >= 40 && b.height <= 120)
                 return {x: b.x, y: b.y, w: b.width, h: b.height, src: (f.src || '').slice(0, 80), via: 'iframe'};
         }
         var el = document.querySelector('input[name="cf-turnstile-response"]');
@@ -147,7 +151,7 @@ _LOCATE_WIDGET_JS = """
             el = el.parentElement;
             if (!el) break;
             var r = el.getBoundingClientRect();
-            if (r.width >= 200 && r.width <= 500 && r.height >= 40 && r.height <= 120)
+            if (r.width >= 180 && r.width <= 500 && r.height >= 40 && r.height <= 120)
                 return {x: r.x, y: r.y, w: r.width, h: r.height, src: '-', via: 'parent'};
         }
         return null;
@@ -159,12 +163,28 @@ _DIAG_JS = """
     var i = document.querySelector('input[name="cf-turnstile-response"]');
     var w = locateWidget();
     var html = document.documentElement.outerHTML || '';
+    var chain = [];
+    var el = i;
+    for (var k = 0; k < 8 && el; k++) {
+        var cr = el.getBoundingClientRect();
+        chain.push((el.tagName || '').toLowerCase() + ':' + Math.round(cr.width) + 'x' + Math.round(cr.height));
+        el = el.parentElement;
+    }
+    var allF = document.querySelectorAll('iframe');
+    var frames = [];
+    for (var f = 0; f < Math.min(allF.length, 5); f++) {
+        var fr = allF[f].getBoundingClientRect();
+        frames.push(Math.round(fr.width) + 'x' + Math.round(fr.height) + ':' + (allF[f].src || '').slice(0, 40));
+    }
     return {
         tokenLen: i && i.value ? i.value.length : 0,
         hasWidget: !!w,
         widgetSize: w ? Math.round(w.w) + 'x' + Math.round(w.h) : '-',
         widgetSrc: w ? w.src : '-',
         via: w ? w.via : '-',
+        iframeCount: allF.length,
+        iframes: frames,
+        parentChain: chain,
         successIcon: !!document.querySelector('#success-icon'),
         interactive: /ray-id|cf-challenge|challenge-platform|challenge-widget/i.test(html),
         url: location.href
