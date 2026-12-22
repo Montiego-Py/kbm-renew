@@ -3,7 +3,6 @@
 
 import os
 import time
-import subprocess
 import requests
 from seleniumbase import SB
 
@@ -100,7 +99,15 @@ _EXPAND_JS = """
         var s = window.getComputedStyle(el);
         if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
             el.style.overflow = 'visible';
+        el.style.minWidth = 'max-content';
     }
+    document.querySelectorAll('iframe').forEach(function(f){
+        if (f.src && f.src.includes('challenges.cloudflare.com')) {
+            f.style.width = '300px'; f.style.height = '65px';
+            f.style.minWidth = '300px';
+            f.style.visibility = 'visible'; f.style.opacity = '1';
+        }
+    });
     return 'done';
 })()
 """
@@ -115,109 +122,6 @@ _SOLVED_JS = """
 (function(){
     var i = document.querySelector('input[name="cf-turnstile-response"]');
     return !!(i && i.value && i.value.length > 20);
-})()
-"""
-
-# 优先取 iframe；closed shadow DOM 不可递归时，从隐藏 input 的父容器反推 widget 位置
-_LOCATE_WIDGET_JS = """
-    function findFrame(root) {
-        var fs = root.querySelectorAll('iframe');
-        var best = null;
-        for (var k = 0; k < fs.length; k++) {
-            var b = fs[k].getBoundingClientRect();
-            if (b.width < 180 || b.width > 500 || b.height < 40 || b.height > 120) continue;
-            if ((fs[k].src || '').indexOf('challenge') >= 0) return fs[k];
-            if (!best) best = fs[k];
-        }
-        if (best) return best;
-        var all = root.querySelectorAll('*');
-        for (var n = 0; n < all.length; n++) {
-            if (all[n].shadowRoot) {
-                var r = findFrame(all[n].shadowRoot);
-                if (r) return r;
-            }
-        }
-        return null;
-    }
-    function locateWidget() {
-        var f = findFrame(document);
-        if (f) {
-            var b = f.getBoundingClientRect();
-            if (b.width >= 180 && b.width <= 500 && b.height >= 40 && b.height <= 120)
-                return {x: b.x, y: b.y, w: b.width, h: b.height, src: (f.src || '').slice(0, 80), via: 'iframe'};
-        }
-        var el = document.querySelector('input[name="cf-turnstile-response"]');
-        for (var k = 0; k < 12 && el; k++) {
-            el = el.parentElement;
-            if (!el) break;
-            var r = el.getBoundingClientRect();
-            if (r.width >= 180 && r.width <= 500 && r.height >= 40 && r.height <= 120)
-                return {x: r.x, y: r.y, w: r.width, h: r.height, src: '-', via: 'parent'};
-        }
-        return null;
-    }
-"""
-
-_DIAG_JS = """
-(function(){""" + _LOCATE_WIDGET_JS + """
-    var i = document.querySelector('input[name="cf-turnstile-response"]');
-    var w = locateWidget();
-    var html = document.documentElement.outerHTML || '';
-    var chain = [];
-    var el = i;
-    for (var k = 0; k < 8 && el; k++) {
-        var cr = el.getBoundingClientRect();
-        chain.push((el.tagName || '').toLowerCase() + ':' + Math.round(cr.width) + 'x' + Math.round(cr.height));
-        el = el.parentElement;
-    }
-    var allF = document.querySelectorAll('iframe');
-    var frames = [];
-    for (var f = 0; f < Math.min(allF.length, 5); f++) {
-        var fr = allF[f].getBoundingClientRect();
-        frames.push(Math.round(fr.width) + 'x' + Math.round(fr.height) + ':' + (allF[f].src || '').slice(0, 40));
-    }
-    return {
-        tokenLen: i && i.value ? i.value.length : 0,
-        hasWidget: !!w,
-        widgetSize: w ? Math.round(w.w) + 'x' + Math.round(w.h) : '-',
-        widgetSrc: w ? w.src : '-',
-        via: w ? w.via : '-',
-        iframeCount: allF.length,
-        iframes: frames,
-        parentChain: chain,
-        successIcon: !!document.querySelector('#success-icon'),
-        interactive: /ray-id|cf-challenge|challenge-platform|challenge-widget/i.test(html),
-        url: location.href
-    };
-})()
-"""
-
-_TS_RECT_JS = """
-(function(){""" + _LOCATE_WIDGET_JS + """
-    return locateWidget();
-})()
-"""
-
-_SIMPLE_DIAG_JS = """
-(function(){
-    var i = document.querySelector('input[name="cf-turnstile-response"]');
-    return {
-        tokenLen: i && i.value ? i.value.length : 0,
-        title: document.title,
-        url: location.href,
-        bodyLen: document.body ? document.body.innerText.length : 0
-    };
-})()
-"""
-
-_WININFO_JS = """
-(function(){
-    return {
-        sx: window.screenX || 0,
-        sy: window.screenY || 0,
-        oh: window.outerHeight,
-        ih: window.innerHeight
-    };
 })()
 """
 
@@ -292,101 +196,13 @@ def js_fill_input(sb, selector: str, text: str):
     }})()
     """)
 
-def _activate_window():
-    for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
-        try:
-            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls], capture_output=True, text=True, timeout=3)
-            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
-            if wids:
-                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]], timeout=3, stderr=subprocess.DEVNULL)
-                time.sleep(0.2)
-                return
-        except Exception:
-            pass
-    try:
-        subprocess.run(["xdotool", "getactivewindow", "windowactivate"], timeout=3, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
-
-def _xdotool_click(x: int, y: int):
-    _activate_window()
-    try:
-        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
-        time.sleep(0.15)
-        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
-    except Exception:
-        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
-
-def _cdp_eval(sb, expression):
-    """经 CDP Runtime.evaluate 读取页面状态。"""
-    try:
-        res = sb.execute_cdp_cmd("Runtime.evaluate", {
-            "expression": expression,
-            "returnByValue": True,
-        })
-        if res.get("exceptionDetails"):
-            return None
-        return res.get("result", {}).get("value")
-    except Exception:
-        return None
-
-def _click_turnstile(sb) -> bool:
-    rect = _cdp_eval(sb, _TS_RECT_JS)
-    if not rect or not rect.get("w") or not rect.get("h"):
-        print("  ⚠️ 未定位到 Turnstile widget")
-        return False
-
-    # 复选框中心在 306x71 容器内的约 (+24, +35) 处
-    vx = rect["x"] + min(28, rect["w"] * 0.08)
-    vy = rect["y"] + rect["h"] * 0.49
-
-    # 屏幕→视口偏移：首次用窗口几何估算，之后由落点追踪精确校准
-    # 真实关系: 视口x = 屏幕x - 窗口X; 视口y = 屏幕y - (窗口Y + 框架高)
-    off_x, off_y = getattr(_click_turnstile, "_offset", (20, 141))
-    ax = int(vx + off_x)
-    ay = int(vy + off_y)
-
-    # 清空 trace 并等待生效，确保下面读到的是本次点击落点
-    _cdp_eval(sb, "window.__clickTrace = []")
-    time.sleep(0.1)
-    print(f"  🖱️ xdotool 点击 Turnstile ({ax}, {ay}) viewport=({vx:.0f},{vy:.0f}) offset=({off_x},{off_y}) via={rect.get('via', '-')}")
-    _xdotool_click(ax, ay)
-
-    trace = None
-    for _ in range(6):
-        time.sleep(0.2)
-        trace = _cdp_eval(sb, "window.__clickTrace && window.__clickTrace.slice(-1)[0]")
-        if trace:
-            break
-    print(f"  🎯 实际落点(clientX/Y): {trace}")
-    if trace:
-        # 偏移 = 屏幕坐标 - 实际视口落点，符号与基准都以此为准
-        real_x = ax - trace["x"]
-        real_y = ay - trace["y"]
-        if (real_x, real_y) != (off_x, off_y):
-            _click_turnstile._offset = (real_x, real_y)
-            print(f"  🔧 校准偏移 off=({real_x},{real_y})")
-    return True
-
-#  人机验证处理（xdotool 真实输入点击）
+#  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     time.sleep(2)
 
-    # 注入点击监听，记录 xdotool 点击实际落在视口的哪个坐标
-    _cdp_eval(sb, """
-    (function(){
-        if (window.__traceReady) return;
-        window.__traceReady = true;
-        window.__clickTrace = [];
-        document.addEventListener('mousedown', function(e){
-            window.__clickTrace.push({x: Math.round(e.clientX), y: Math.round(e.clientY)});
-        }, true);
-    })()
-    """)
-
     # 检查是否已静默通过
-    if _cdp_eval(sb, _SOLVED_JS):
+    if sb.execute_script(_SOLVED_JS):
         print("✅ 已静默通过")
         return True
 
@@ -396,40 +212,29 @@ def handle_turnstile(sb) -> bool:
         except Exception: pass
         time.sleep(0.5)
 
-    # Turnstile iframe 在 closed shadow DOM 内，只能用真实 X11 输入点击
+    # 使用 SeleniumBase 内置 uc_gui_click_captcha 处理 Turnstile
+    # 该方法自动完成：检测验证码类型 → 定位 iframe → 计算坐标 → PyAutoGUI 平滑点击
     for attempt in range(6):
-        if _cdp_eval(sb, _SOLVED_JS):
+        if sb.execute_script(_SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
-        print(f"🖱️ 第 {attempt + 1} 次 xdotool 点击 Turnstile...")
-        _click_turnstile(sb)
+        print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
+        try:
+            sb.uc_gui_click_captcha()
+        except Exception as e:
+            print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
 
         # 等待验证结果（最多 8 秒）
         for _ in range(16):
             time.sleep(0.5)
-            if _cdp_eval(sb, _SOLVED_JS):
+            if sb.execute_script(_SOLVED_JS):
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
-
-        # 记录点击后的即时状态，区分「未点中」与「点了但被拒/页面跳转」
-        try:
-            d = _cdp_eval(sb, _SIMPLE_DIAG_JS)
-            print(f"  🔎 第 {attempt + 1} 次后: url={sb.get_current_url()} diag={d}")
-        except Exception as e:
-            print(f"  🔎 第 {attempt + 1} 次后诊断异常: {e} url={sb.get_current_url()}")
 
         print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
 
     print("  ❌ Turnstile 6 次均失败")
-    try:
-        print(f"  🔎 诊断信息: {_cdp_eval(sb, _DIAG_JS)}")
-    except Exception as e:
-        print(f"  🔎 诊断信息获取失败: {e}")
-    cur_url = sb.get_current_url().split('?')[0].lower()
-    if cur_url.startswith(f"{BASE_URL}/dashboard") or "Dashboard | KataBump" in (sb.get_title() or "").lower():
-        print("✅ Turnstile 实际已通过（页面已跳转至 dashboard）")
-        return True
     return False
 
 #  账户登录
