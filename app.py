@@ -330,6 +330,38 @@ def _cdp_eval(sb, expression):
     except Exception:
         return None
 
+def _chrome_window_origin():
+    """用 xdotool 取 Chrome 窗口左上角在屏幕上的真实坐标，返回 (x, y)。"""
+    try:
+        r = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--class", "chrome"],
+            capture_output=True, text=True, timeout=3,
+        )
+        wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+        if not wids:
+            r = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--class", "chromium"],
+                capture_output=True, text=True, timeout=3,
+            )
+            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+        if not wids:
+            return None
+        geo = subprocess.run(
+            ["xdotool", "getwindowgeometry", "--shell", wids[0]],
+            capture_output=True, text=True, timeout=3,
+        )
+        vals = {}
+        for line in geo.stdout.strip().split("\n"):
+            if "=" in line:
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip()
+        x, y = int(vals.get("X", 0)), int(vals.get("Y", 0))
+        print(f"  🪟 Chrome 窗口几何: X={x} Y={y} W={vals.get('WIDTH')} H={vals.get('HEIGHT')}")
+        return x, y
+    except Exception as e:
+        print(f"  ⚠️ 获取 Chrome 窗口几何失败: {e}")
+        return None
+
 def _click_turnstile(sb) -> bool:
     rect = _cdp_eval(sb, _TS_RECT_JS)
     if not rect or not rect.get("w") or not rect.get("h"):
@@ -339,11 +371,17 @@ def _click_turnstile(sb) -> bool:
     # 复选框中心在 306x71 容器内的约 (+24, +35) 处
     vx = rect["x"] + min(28, rect["w"] * 0.08)
     vy = rect["y"] + rect["h"] * 0.49
+
+    origin = _chrome_window_origin()
     wi = _cdp_eval(sb, _WININFO_JS) or {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
-    bar = wi["oh"] - wi["ih"]  # 浏览器窗口装饰栏高度
-    ax = int(vx + wi["sx"])
-    ay = int(vy + wi["sy"] + bar)
-    print(f"  🖱️ xdotool 点击 Turnstile ({ax}, {ay}) widget={rect['w']:.0f}x{rect['h']:.0f} via={rect.get('via', '-')}")
+    if origin:
+        # 窗口内容区起点 = 窗口左上角 + 标题栏；outerHeight-innerHeight 是含地址栏的框架高度
+        ax = int(origin[0] + vx)
+        ay = int(origin[1] + (wi["oh"] - wi["ih"]) + vy)
+    else:
+        ax = int(vx + wi["sx"])
+        ay = int(vy + wi["sy"] + (wi["oh"] - wi["ih"]))
+    print(f"  🖱️ xdotool 点击 Turnstile ({ax}, {ay}) viewport=({vx:.0f},{vy:.0f}) via={rect.get('via', '-')}")
     _xdotool_click(ax, ay)
     return True
 
