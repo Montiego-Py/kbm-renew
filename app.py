@@ -118,8 +118,8 @@ _SOLVED_JS = """
 })()
 """
 
-# iframe 藏在 shadow DOM 中，常规 querySelector 无法命中，须逐层递归
-_FIND_FRAME_JS = """
+# 优先取 iframe；closed shadow DOM 不可递归时，从隐藏 input 的父容器反推 widget 位置
+_LOCATE_WIDGET_JS = """
     function findFrame(root) {
         var fs = root.querySelectorAll('iframe');
         for (var k = 0; k < fs.length; k++) {
@@ -135,19 +135,36 @@ _FIND_FRAME_JS = """
         }
         return null;
     }
+    function locateWidget() {
+        var f = findFrame(document);
+        if (f) {
+            var b = f.getBoundingClientRect();
+            if (b.width && b.height)
+                return {x: b.x, y: b.y, w: b.width, h: b.height, src: (f.src || '').slice(0, 80), via: 'iframe'};
+        }
+        var el = document.querySelector('input[name="cf-turnstile-response"]');
+        for (var k = 0; k < 12 && el; k++) {
+            el = el.parentElement;
+            if (!el) break;
+            var r = el.getBoundingClientRect();
+            if (r.width >= 200 && r.width <= 500 && r.height >= 40 && r.height <= 120)
+                return {x: r.x, y: r.y, w: r.width, h: r.height, src: '-', via: 'parent'};
+        }
+        return null;
+    }
 """
 
 _DIAG_JS = """
-(function(){""" + _FIND_FRAME_JS + """
+(function(){""" + _LOCATE_WIDGET_JS + """
     var i = document.querySelector('input[name="cf-turnstile-response"]');
-    var f = findFrame(document);
+    var w = locateWidget();
     var html = document.documentElement.outerHTML || '';
-    var r = f ? f.getBoundingClientRect() : null;
     return {
         tokenLen: i && i.value ? i.value.length : 0,
-        hasIframe: !!f,
-        iframeSize: r ? Math.round(r.width) + 'x' + Math.round(r.height) : '-',
-        iframeSrc: f ? (f.src || '').slice(0, 80) : '-',
+        hasWidget: !!w,
+        widgetSize: w ? Math.round(w.w) + 'x' + Math.round(w.h) : '-',
+        widgetSrc: w ? w.src : '-',
+        via: w ? w.via : '-',
         successIcon: !!document.querySelector('#success-icon'),
         interactive: /ray-id|cf-challenge|challenge-platform|challenge-widget/i.test(html),
         url: location.href
@@ -156,12 +173,8 @@ _DIAG_JS = """
 """
 
 _TS_RECT_JS = """
-(function(){""" + _FIND_FRAME_JS + """
-    var f = findFrame(document);
-    if (!f) return null;
-    var b = f.getBoundingClientRect();
-    if (!b.width || !b.height) return null;
-    return {x: b.x, y: b.y, w: b.width, h: b.height, src: (f.src || '')};
+(function(){""" + _LOCATE_WIDGET_JS + """
+    return locateWidget();
 })()
 """
 
@@ -276,12 +289,12 @@ def _activate_window():
 def _cdp_click_turnstile(sb) -> bool:
     rect = sb.execute_script(_TS_RECT_JS)
     if not rect or not rect.get("w") or not rect.get("h"):
-        print("  ⚠️ 未定位到 Turnstile iframe（含 shadow DOM）")
+        print("  ⚠️ 未定位到 Turnstile widget（iframe 与父容器回退均失败）")
         return False
 
-    x = rect["x"] + min(30, rect["w"] * 0.1)
+    x = rect["x"] + min(28, rect["w"] * 0.085)
     y = rect["y"] + rect["h"] / 2.0
-    print(f"  🖱️ CDP 点击 Turnstile ({x:.0f}, {y:.0f}) iframe={rect['w']:.0f}x{rect['h']:.0f}")
+    print(f"  🖱️ CDP 点击 Turnstile ({x:.0f}, {y:.0f}) widget={rect['w']:.0f}x{rect['h']:.0f} via={rect.get('via', '-')}")
     try:
         sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
             "type": "mouseMoved", "x": x - 40, "y": y - 20,
