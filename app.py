@@ -330,38 +330,6 @@ def _cdp_eval(sb, expression):
     except Exception:
         return None
 
-def _chrome_window_origin():
-    """用 xdotool 取 Chrome 窗口左上角在屏幕上的真实坐标，返回 (x, y)。"""
-    try:
-        r = subprocess.run(
-            ["xdotool", "search", "--onlyvisible", "--class", "chrome"],
-            capture_output=True, text=True, timeout=3,
-        )
-        wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
-        if not wids:
-            r = subprocess.run(
-                ["xdotool", "search", "--onlyvisible", "--class", "chromium"],
-                capture_output=True, text=True, timeout=3,
-            )
-            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
-        if not wids:
-            return None
-        geo = subprocess.run(
-            ["xdotool", "getwindowgeometry", "--shell", wids[0]],
-            capture_output=True, text=True, timeout=3,
-        )
-        vals = {}
-        for line in geo.stdout.strip().split("\n"):
-            if "=" in line:
-                k, v = line.split("=", 1)
-                vals[k.strip()] = v.strip()
-        x, y = int(vals.get("X", 0)), int(vals.get("Y", 0))
-        print(f"  🪟 Chrome 窗口几何: X={x} Y={y} W={vals.get('WIDTH')} H={vals.get('HEIGHT')}")
-        return x, y
-    except Exception as e:
-        print(f"  ⚠️ 获取 Chrome 窗口几何失败: {e}")
-        return None
-
 def _click_turnstile(sb) -> bool:
     rect = _cdp_eval(sb, _TS_RECT_JS)
     if not rect or not rect.get("w") or not rect.get("h"):
@@ -372,20 +340,11 @@ def _click_turnstile(sb) -> bool:
     vx = rect["x"] + min(28, rect["w"] * 0.08)
     vy = rect["y"] + rect["h"] * 0.49
 
-    origin = _chrome_window_origin()
-    if origin:
-        base_x = origin[0] + vx
-        base_y = origin[1] + vy
-    else:
-        wi = _cdp_eval(sb, _WININFO_JS) or {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
-        base_x = vx + wi["sx"]
-        base_y = vy + wi["sy"]
-
-    # 用实测落点校准屏幕坐标与视口坐标的偏差（Xvfb 下框架高度换算不可靠）
-    # 已知 Xvfb 框架高约 143px，作为初值；再由落点追踪动态修正
-    off_x, off_y = getattr(_click_turnstile, "_offset", (0, 143))
-    ax = int(base_x + off_x)
-    ay = int(base_y + off_y)
+    # 屏幕→视口偏移：首次用窗口几何估算，之后由落点追踪精确校准
+    # 真实关系: 视口x = 屏幕x - 窗口X; 视口y = 屏幕y - (窗口Y + 框架高)
+    off_x, off_y = getattr(_click_turnstile, "_offset", (20, 141))
+    ax = int(vx + off_x)
+    ay = int(vy + off_y)
 
     # 清空 trace 并等待生效，确保下面读到的是本次点击落点
     _cdp_eval(sb, "window.__clickTrace = []")
@@ -401,11 +360,12 @@ def _click_turnstile(sb) -> bool:
             break
     print(f"  🎯 实际落点(clientX/Y): {trace}")
     if trace:
-        dx = int(vx - trace["x"])
-        dy = int(vy - trace["y"])
-        if (dx, dy) != (off_x, off_y):
-            _click_turnstile._offset = (dx, dy)
-            print(f"  🔧 校准偏移 dx={dx} dy={dy}")
+        # 偏移 = 屏幕坐标 - 实际视口落点，符号与基准都以此为准
+        real_x = ax - trace["x"]
+        real_y = ay - trace["y"]
+        if (real_x, real_y) != (off_x, off_y):
+            _click_turnstile._offset = (real_x, real_y)
+            print(f"  🔧 校准偏移 off=({real_x},{real_y})")
     return True
 
 #  人机验证处理（xdotool 真实输入点击）
