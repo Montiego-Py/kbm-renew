@@ -123,7 +123,6 @@ _EXPAND_JS = """
         var s = window.getComputedStyle(el);
         if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
             el.style.overflow = 'visible';
-        el.style.minWidth = 'max-content';
     }
     document.querySelectorAll('iframe').forEach(function(f){
         if (f.src && f.src.includes('challenges.cloudflare.com')) {
@@ -146,6 +145,24 @@ _SOLVED_JS = """
 (function(){
     var i = document.querySelector('input[name="cf-turnstile-response"]');
     return !!(i && i.value && i.value.length > 20);
+})()
+"""
+
+_TOKEN_JS = """
+(function(){
+    var i = document.querySelector('input[name="cf-turnstile-response"]');
+    return i && i.value ? i.value.length : 0;
+})()
+"""
+
+# 站点用 data-size="flexible"，widget 被拉成全宽条；取真实 rect 供坐标换算
+_TS_RECT_JS = """
+(function(){
+    var el = document.querySelector('.cf-turnstile');
+    if (!el) return null;
+    var r = el.getBoundingClientRect();
+    return {x: r.x, y: r.y, w: r.width, h: r.height,
+            ih: window.innerHeight, sy: window.pageYOffset};
 })()
 """
 
@@ -220,7 +237,28 @@ def js_fill_input(sb, selector: str, text: str):
     }})()
     """)
 
-#  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
+#  人机验证处理（flexible 布局按实际 widget rect 定位复选框）
+def _click_turnstile_flexible(sb) -> bool:
+    """data-size="flexible" 下复选框中心在 widget 左上角约 (+18,+32)；
+    SeleniumBase 内置方法固定用 +28，会打到复选框右边缘导致漏点。"""
+    rect = sb.execute_script(_TS_RECT_JS)
+    if not rect or not rect.get("w"):
+        print("  ⚠️ 未定位到 .cf-turnstile widget")
+        return False
+
+    wr = sb.get_window_rect()
+    x = wr["x"] + rect["x"] + 18
+    y = (wr["y"] + wr["height"]) - rect["ih"] + rect["y"] - rect["sy"] + 32
+    print(f"  🖱️ flexible 点击: widget=({rect['x']:.0f},{rect['y']:.0f}) "
+          f"size={rect['w']:.0f}x{rect['h']:.0f} screen=({x:.0f},{y:.0f})")
+    try:
+        sb.uc_gui_click_x_y(x, y)
+        return True
+    except Exception as e:
+        print(f"  ⚠️ uc_gui_click_x_y 异常: {e}")
+        return False
+
+
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     time.sleep(2)
@@ -236,18 +274,26 @@ def handle_turnstile(sb) -> bool:
         except Exception: pass
         time.sleep(0.5)
 
-    # 使用 SeleniumBase 内置 uc_gui_click_captcha 处理 Turnstile
-    # 该方法自动完成：检测验证码类型 → 定位 iframe → 计算坐标 → PyAutoGUI 平滑点击
+    print(f"  🔎 诊断: tokenLen={sb.execute_script(_TOKEN_JS)} "
+          f"widget={sb.execute_script(_TS_RECT_JS)} url={sb.get_current_url()}")
+
     for attempt in range(6):
         if sb.execute_script(_SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
-        print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
-        try:
-            sb.uc_gui_click_captcha()
-        except Exception as e:
-            print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
+        # 前 3 次用 flexible 校正坐标，后 3 次回退到 SeleniumBase 内置方法
+        if attempt < 3:
+            print(f"🖱️ 第 {attempt + 1} 次点击 Turnstile（flexible 校正）...")
+            clicked = _click_turnstile_flexible(sb)
+            print(f"  🔎 点击已发出={clicked}")
+        else:
+            print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
+            try:
+                result = sb.uc_gui_click_captcha()
+                print(f"  🔎 内置方法返回={result}")
+            except Exception as e:
+                print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
 
         # 等待验证结果（最多 8 秒）
         for _ in range(16):
@@ -256,6 +302,8 @@ def handle_turnstile(sb) -> bool:
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
 
+        print(f"  🔎 第 {attempt + 1} 次后: tokenLen={sb.execute_script(_TOKEN_JS)} "
+              f"url={sb.get_current_url()}")
         print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
 
     print("  ❌ Turnstile 6 次均失败")
