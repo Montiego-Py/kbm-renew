@@ -87,6 +87,30 @@ def send_tg_message(status_icon, status_text, time_left=""):
     except Exception as e:
         print(f"⚠️ Telegram 通知发送异常: {e}")
 
+def send_tg_photo(photo_path, caption=""):
+    """通过 Telegram 发送截图，失败时降级为文字通知。"""
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("ℹ️ 未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过截图推送。")
+        return
+    if not os.path.isfile(photo_path):
+        print(f"⚠️ 截图不存在，跳过推送: {photo_path}")
+        return
+
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto"
+    try:
+        with open(photo_path, "rb") as f:
+            files = {"photo": (os.path.basename(photo_path), f)}
+            data = {"chat_id": TG_CHAT_ID, "caption": caption}
+            r = requests.post(url, data=data, files=files, timeout=20)
+        if r.status_code == 200:
+            print("📩 Telegram 截图推送成功！")
+        else:
+            print(f"⚠️ Telegram 截图推送失败: {r.text}")
+            send_tg_message("⚠️", "截图推送失败，改用文字通知", caption)
+    except Exception as e:
+        print(f"⚠️ Telegram 截图推送异常: {e}")
+        send_tg_message("⚠️", "截图推送异常，改用文字通知", caption)
+
 #  页面注入脚本
 _EXPAND_JS = """
 (function() {
@@ -271,6 +295,7 @@ def login(sb, email=None, password=None) -> bool:
             print(f"  当前 URL: {cur_url}")
             print(f"  当前标题: {page_title}")
             sb.save_screenshot("login_load_fail.png")
+            send_tg_photo("login_load_fail.png", f"❌ 登录页未加载出表单\nURL: {cur_url}\n标题: {page_title}")
             return False
 
     print("🍪 关闭可能的 Cookie 弹窗...")
@@ -305,6 +330,7 @@ def login(sb, email=None, password=None) -> bool:
         if not handle_turnstile(sb):
             print("❌ 登录界面的 Turnstile 验证失败")
             sb.save_screenshot("login_turnstile_fail.png")
+            send_tg_photo("login_turnstile_fail.png", "❌ Turnstile 验证失败（登录页）")
             return False
     else:
         print("ℹ️ 未检测到 Turnstile")
@@ -328,6 +354,7 @@ def login(sb, email=None, password=None) -> bool:
         
     print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {page_title})")
     sb.save_screenshot("login_failed.png")
+    send_tg_photo("login_failed.png", f"❌ 登录失败，未跳转到账户页\nURL: {sb.get_current_url()}\n标题: {page_title}")
     return False
 
 # ===== 自动续期流程 =====
@@ -400,6 +427,7 @@ def _goto_server_detail(sb) -> bool:
         except Exception:
             pass
         sb.save_screenshot("servers_page_fail.png")
+        send_tg_photo("servers_page_fail.png", "❌ 未找到服务器详情页入口")
         return False
 
     print("🖱️  点击 'See' 进入服务器详情页...")

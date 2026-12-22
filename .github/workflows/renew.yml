@@ -60,18 +60,6 @@ jobs:
           git push origin HEAD:${{ github.ref_name }}
         fi
 
-    - name: 📸 上传失败截图
-      if: always()
-      uses: actions/upload-artifact@v6
-      with:
-        name: katabump-login-screenshots
-        path: |
-          login_turnstile_fail.png
-          login_failed.png
-          login_load_fail.png
-        if-no-files-found: ignore
-        retention-days: 7
-
     - name: 🧹 清理旧的工作流运行记录
       if: always()
       env:
