@@ -344,9 +344,9 @@ def _cdp_hit_test(sb, x, y):
             return f"none(raw={res})"
         d = sb.execute_cdp_cmd("DOM.describeNode", {"nodeId": nid})
         node = d.get("node", {})
-        attrs = node.get("attributes", [])
-        cls = dict(zip(attrs[::2], attrs[1::2])).get("class", "")
-        return f"{node.get('nodeName')} class={cls!r} shadowDepth={node.get('shadowRootDepth', 0)}"
+        attrs = dict(zip(node.get("attributes", [])[::2], node.get("attributes", [])[1::2]))
+        extra = f" src={attrs.get('src', '')[:80]!r}" if node.get("nodeName") == "IFRAME" else ""
+        return f"{node.get('nodeName')} class={attrs.get('class', '')!r} shadowDepth={node.get('shadowRootDepth', 0)}{extra}"
     except Exception as e:
         return f"err: {e}"
 
@@ -387,37 +387,33 @@ def _cdp_node_rect(sb, node_id):
     })
     return r.get("result", {}).get("value")
 
-def _find_cf_frame(tree):
-    frame = tree.get("frame", {})
-    url = frame.get("url", "")
-    if "challenges.cloudflare.com" in url or "challenge-platform" in url:
-        return frame.get("id")
+def _all_child_frames(tree):
+    frames = []
     for child in tree.get("childFrames", []):
-        fid = _find_cf_frame(child)
-        if fid:
-            return fid
-    return None
+        frames.append(child["frame"])
+        frames.extend(_all_child_frames(child))
+    return frames
 
 def _cdp_checkbox_rect(sb):
-    """在 Turnstile iframe 上下文内查找复选框，返回相对于 iframe 视口的 rect。"""
+    """遍历所有子 frame 查找 Turnstile 复选框，返回相对于 iframe 视口的 rect。"""
     try:
         sb.execute_cdp_cmd("DOM.enable", {})
         tree = sb.execute_cdp_cmd("Page.getFrameTree", {})
-        fid = _find_cf_frame(tree.get("frameTree", {}))
-        if not fid:
-            return None
-        doc = sb.execute_cdp_cmd("DOM.getDocument", {
-            "frameId": fid, "depth": -1, "pierce": True,
-        })
-        root = doc["root"]["nodeId"]
-        for sel in ('input[type="checkbox"]', '[role="checkbox"]', '.cb', '#checkbox', 'span'):
-            res = sb.execute_cdp_cmd("DOM.querySelectorAll", {
-                "nodeId": root, "selector": sel, "pierce": True,
+        frames = _all_child_frames(tree.get("frameTree", {}))
+        print(f"  🧩 子 frame: {[(f.get('id'), (f.get('url') or '')[:60]) for f in frames]}")
+        for f in frames:
+            doc = sb.execute_cdp_cmd("DOM.getDocument", {
+                "frameId": f["id"], "depth": -1, "pierce": True,
             })
-            for nid in res.get("nodeIds", [])[:5]:
-                r = _cdp_node_rect(sb, nid)
-                if r and 8 <= r["w"] <= 60 and 8 <= r["h"] <= 60:
-                    return r
+            root = doc["root"]["nodeId"]
+            for sel in ('input[type="checkbox"]', '[role="checkbox"]', '.cb', '#checkbox', 'span'):
+                res = sb.execute_cdp_cmd("DOM.querySelectorAll", {
+                    "nodeId": root, "selector": sel, "pierce": True,
+                })
+                for nid in res.get("nodeIds", [])[:5]:
+                    r = _cdp_node_rect(sb, nid)
+                    if r and 8 <= r["w"] <= 60 and 8 <= r["h"] <= 60:
+                        return r
     except Exception as e:
         print(f"  ⚠️ iframe 内复选框定位异常: {e}")
     return None
