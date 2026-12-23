@@ -207,6 +207,40 @@ class NodriverSession:
                     "nativeVirtualKeyCode": 13,
                 })
 
+    def _click_viewport(self, x, y):
+        """CDP 真实鼠标事件（trusted），带平滑移动轨迹。"""
+        x0, y0 = x - 40, y - 30
+        for i in range(5):
+            self.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": "mouseMoved",
+                "x": x0 + (x - x0) * i / 4,
+                "y": y0 + (y - y0) * i / 4,
+            })
+            time.sleep(0.04)
+        for typ in ("mousePressed", "mouseReleased"):
+            self.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": typ,
+                "x": x,
+                "y": y,
+                "button": "left",
+                "clickCount": 1,
+            })
+
     def uc_gui_click_captcha(self):
-        """nodriver 内置 CF 复选框模板匹配点击。"""
-        return self._call(self._tab.verify_cf())
+        """按 widget 容器坐标点击 Turnstile 复选框，默认模板仅适配浅色主题故不优先用 verify_cf。"""
+        rect = self.execute_script("""
+        (function(){
+            var w = document.querySelector('.cf-turnstile');
+            if (!w) return null;
+            var r = w.getBoundingClientRect();
+            return {x: r.x, y: r.y, w: r.width, h: r.height};
+        })()
+        """)
+        if not rect or not rect.get("w") or not rect.get("h"):
+            return False
+        # 复选框位于 flexible 容器左侧约 (+24, 中心高)，与深色/浅色主题无关
+        x = rect["x"] + 24
+        y = rect["y"] + rect["h"] * 0.5
+        print(f"      🖱️  CDP 点击复选框 ({x:.0f}, {y:.0f}) widget={rect['w']:.0f}x{rect['h']:.0f}")
+        self._click_viewport(x, y)
+        return True

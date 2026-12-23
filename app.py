@@ -328,23 +328,19 @@ def _child_frames_dump(sb):
 
 
 def _has_challenge_frame(sb):
-    """已出现挑战帧（URL 含 CF 域，或 about:blank 帧内已渲染验证内容）。"""
-    if any("challenges.cloudflare.com" in (f.get("url") or "") for f in _cdp_frames(sb)):
-        return True
-    for _, text, html in _child_frames_dump(sb):
-        if "verify" in text.lower() or "challenge" in text.lower() or re.search(r"\b(?:3|6)\d{5}\b", text + html):
-            return True
-    return False
+    """Turnstile 子帧为 about:blank + closed shadow DOM，文本读不到，以子帧存在为准。"""
+    return len(_cdp_frames(sb)) > 1
 
 
-def _wait_turnstile_checkbox(sb, timeout=90):
-    """等待 Turnstile 复选框渲染完成（慢代理下可能超过 30 秒）。"""
+def _wait_turnstile_checkbox(sb, timeout=30):
+    """等待 Turnstile 子帧出现并留出短暂渲染时间，不能久等以免触发 CF auto_timeout。"""
     for i in range(timeout):
         if _eval_js(sb, _SOLVED_JS):
             print(f"✅ Turnstile 已静默通过（{i+1}s）")
             return True
         if _has_challenge_frame(sb):
-            print(f"✅ 挑战帧/复选框已渲染（{i+1}s）")
+            time.sleep(1.5)  # 等待复选框像素渲染完成
+            print(f"✅ 挑战子帧已出现（{i+1}s），开始点击")
             return True
         time.sleep(1)
     return False
@@ -396,6 +392,8 @@ def _diag_turnstile(sb, tag=""):
     print(f"  🔎 {prefix}DOM iframes: {state.get('iframes')}")
     print(f"  🔎 {prefix}CF资源加载(status=0 为跨域无 TAO 限制): {state.get('cfResources')}")
     print(f"  🔎 {prefix}资源加载错误: {state.get('resErrors')}")
+    if any("auto_timeout" in (r.get("url") or "") for r in (state.get("cfResources") or [])):
+        print(f"  🚨 {prefix}CF 挑战交互超时（auto_timeout）：未及时点击复选框")
 
     # 父页面 JS 跨域无法读 challenge iframe，借 CDP 隔离世界读取错误码
     codes = set()
@@ -415,10 +413,10 @@ def _diag_turnstile(sb, tag=""):
     if codes:
         for code in sorted(codes):
             print(f"  🚨 {prefix}Turnstile 错误码: {_explain_ts_error(code)}")
-    elif any("verify" in t.lower() for _, t in snippets):
-        print(f"  ✅ {prefix}检测到 Turnstile 复选框已渲染，可点击")
+    elif _has_challenge_frame(sb):
+        print(f"  ✅ {prefix}检测到挑战子帧（复选框可能位于 closed shadow DOM，innerText 为空属正常）")
     else:
-        print(f"  ⏳ {prefix}挑战帧尚未渲染完成（亲子帧 about:blank 为空或仍在加载）")
+        print(f"  ⏳ {prefix}挑战子帧尚未出现")
     return sorted(codes)
 
 
@@ -448,9 +446,10 @@ def handle_turnstile(sb) -> bool:
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
-        # 每次点击前确认复选框已渲染，避免对着空白 about:blank 盲点
-        if not _wait_turnstile_checkbox(sb, timeout=15):
-            print(f"  ⏳ 第 {attempt + 1} 次点击前复选框仍未渲染，继续等待...")
+        # 子帧出现即尽快点击，避免 CF auto_timeout；仅在子帧缺失时短暂等待
+        if not _has_challenge_frame(sb):
+            print(f"  ⏳ 第 {attempt + 1} 次点击前挑战子帧缺失，短暂等待...")
+            _wait_turnstile_checkbox(sb, timeout=10)
 
         print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
         try:
@@ -558,10 +557,10 @@ def login(sb, email=None, password=None) -> bool:
         time.sleep(1)
 
     if ts_found:
-        # 慢代理下 Turnstile 复选框可能晚于隐藏 input 几十秒才渲染，给足 90 秒
-        print("⏳ 等待 Turnstile 复选框渲染...")
-        if not _wait_turnstile_checkbox(sb, timeout=90):
-            print("⚠️ 90s 内复选框未渲染，输出资源加载诊断")
+        # 子帧出现后需尽快点击，避免 CF 触发 auto_timeout（约 90s）
+        print("⏳ 等待 Turnstile 挑战子帧出现...")
+        if not _wait_turnstile_checkbox(sb, timeout=30):
+            print("⚠️ 30s 内挑战子帧未出现，输出资源加载诊断")
             _diag_turnstile(sb, "挑战帧超时")
 
         if not handle_turnstile(sb):
