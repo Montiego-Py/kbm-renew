@@ -20,11 +20,17 @@ jobs:
         python-version: '3.12'
 
     - name: 🛠️ 安装系统依赖和python依赖
+      env:
+        BROWSER_ENGINE: ${{ secrets.BROWSER_ENGINE }}
       run: |
         sudo apt-get update
         sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
-        pip install seleniumbase requests
-        seleniumbase install chromedriver
+        if [ "$BROWSER_ENGINE" = "nodriver" ]; then
+          pip install nodriver opencv-python-headless requests
+        else
+          pip install seleniumbase requests
+          seleniumbase install chromedriver
+        fi
 
     - name: ⚙ 设置代理 (sing-box)
       continue-on-error: true
@@ -41,6 +47,7 @@ jobs:
         HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        BROWSER_ENGINE: ${{ secrets.BROWSER_ENGINE }}
       run: |
         xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
           python3 app.py

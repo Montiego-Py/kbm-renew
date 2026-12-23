@@ -6,7 +6,9 @@ import os
 import re
 import time
 import requests
-from seleniumbase import SB
+
+# 浏览器引擎: seleniumbase (默认) 或 nodriver (纯 CDP 指纹更干净)
+BROWSER_ENGINE = os.environ.get("BROWSER_ENGINE", "seleniumbase").strip().lower()
 
 # 从环境变量获取账号密码和 TG 配置
 EMAIL        = os.environ.get("KATABUMP_EMAIL") or ""    # 登录邮箱(单账号模式)
@@ -876,6 +878,17 @@ def main():
         print("🌐 未使用代理，直连访问")
     _probe_cf_network(sb_kwargs.get("proxy"))
 
+    if BROWSER_ENGINE == "nodriver":
+        from nodriver_engine import NodriverSession
+        def make_session():
+            return NodriverSession(proxy=sb_kwargs.get("proxy"))
+        print("🧭 浏览器引擎: nodriver (纯 CDP)")
+    else:
+        from seleniumbase import SB
+        def make_session():
+            return SB(**sb_kwargs)
+        print("🧭 浏览器引擎: seleniumbase (UC 模式)")
+
     accounts = load_accounts()
     if not accounts:
         print("❌ 未配置任何账号: 请设置 USERS_JSON 或 KATABUMP_EMAIL/KATABUMP_PASSWORD")
@@ -889,7 +902,7 @@ def main():
         print(f"📧 账号 {idx}/{len(accounts)}: {acct['email']}")
         print("=" * 30)
 
-        with SB(**sb_kwargs) as sb:
+        with make_session() as sb:
             try:
                 sb.open("https://api.ip.sb/ip")
                 print(f"📍  当前出口IP: {sb.get_text('body')}")
