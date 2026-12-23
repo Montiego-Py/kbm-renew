@@ -152,16 +152,28 @@ _TS_STATE_JS = """
 (function(){
     var i = document.querySelector('input[name="cf-turnstile-response"]');
     var w = document.querySelector('.cf-turnstile');
-    var frames = [];
+    var iframes = [];
     document.querySelectorAll('iframe').forEach(function(f){
-        frames.push((f.src || '').slice(0, 120));
+        iframes.push({
+            src: (f.src || '').slice(0, 140),
+            srcdoc: (f.getAttribute('srcdoc') || '').slice(0, 80),
+            html: (f.outerHTML || '').slice(0, 220)
+        });
     });
+    var cfRes = performance.getEntriesByType('resource')
+        .filter(function(e){ return e.name.indexOf('challenges.cloudflare.com') >= 0; })
+        .map(function(e){
+            return {url: e.name.slice(0, 140), status: e.responseStatus, size: e.transferSize, ms: Math.round(e.duration)};
+        });
     return {
         tokenLen: i && i.value ? i.value.length : 0,
         hasInput: !!i,
         sitekey: w ? w.getAttribute('data-sitekey') : null,
         size: w ? w.getAttribute('data-size') : null,
-        frames: frames,
+        turnstileType: typeof window.turnstile,
+        widgetHtml: w ? (w.outerHTML || '').slice(0, 300) : null,
+        iframes: iframes,
+        cfResources: cfRes,
         tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
         lang: navigator.language,
         url: location.href
@@ -262,13 +274,17 @@ def _diag_turnstile(sb, tag=""):
         state = {"error": str(e)}
     print(
         f"  🔎 {prefix}父页面: tokenLen={state.get('tokenLen')} "
-        f"sitekey={state.get('sitekey')} tz={state.get('tz')} lang={state.get('lang')} "
-        f"frames={state.get('frames')}"
+        f"sitekey={state.get('sitekey')} turnstile={state.get('turnstileType')} "
+        f"tz={state.get('tz')} lang={state.get('lang')}"
     )
+    print(f"  🔎 {prefix}widget: {state.get('widgetHtml')}")
+    print(f"  🔎 {prefix}DOM iframes: {state.get('iframes')}")
+    print(f"  🔎 {prefix}CF资源加载: {state.get('cfResources')}")
 
     # 父页面 JS 跨域无法读 challenge iframe，借 CDP 隔离世界读取错误码
     codes = set()
     snippets = []
+    all_frame_urls = []
     try:
         tree = sb.execute_cdp_cmd("Page.getFrameTree", {})
         frames = []
@@ -280,6 +296,7 @@ def _diag_turnstile(sb, tag=""):
                 _walk(child)
 
         _walk(tree.get("frameTree", {}))
+        all_frame_urls = [(f.get("id"), (f.get("url") or "")[:120]) for f in frames]
         for frame in frames:
             if "challenges.cloudflare.com" not in (frame.get("url") or ""):
                 continue
@@ -309,11 +326,14 @@ def _diag_turnstile(sb, tag=""):
     except Exception as e:
         print(f"  ⚠️ {prefix}获取 frameTree 失败: {e}")
 
+    print(f"  🔎 {prefix}CDP frames: {all_frame_urls}")
     for url, text in snippets:
         print(f"  🔎 {prefix}iframe: {url} text={text!r}")
     if codes:
         for code in sorted(codes):
             print(f"  🚨 {prefix}Turnstile 错误码: {_explain_ts_error(code)}")
+    elif not any("challenges.cloudflare.com" in u for _, u in all_frame_urls):
+        print(f"  🚨 {prefix}未加载 challenges.cloudflare.com 挑战帧（api.js 被挡/初始化失败/UC 重连中断）")
     else:
         print(f"  ℹ️ {prefix}未捕获到 Turnstile 错误码（点击未生效或页面已跳转）")
     return sorted(codes)
