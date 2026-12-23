@@ -281,6 +281,14 @@ class NodriverSession:
             sx, sy = vals["X"] + int(x), vals["Y"] + int(y)
             subprocess.run(["xdotool", "windowactivate", "--sync", wid],
                            timeout=3, stderr=subprocess.DEVNULL)
+            x0, y0 = sx - 40, sy - 30
+            for i in range(5):
+                subprocess.run(
+                    ["xdotool", "mousemove", str(int(x0 + (sx - x0) * i / 4)),
+                     str(int(y0 + (sy - y0) * i / 4))],
+                    timeout=3, stderr=subprocess.DEVNULL,
+                )
+                time.sleep(0.04)
             subprocess.run(["xdotool", "mousemove", "--sync", str(sx), str(sy)],
                            timeout=3, stderr=subprocess.DEVNULL)
             time.sleep(0.1)
@@ -305,9 +313,8 @@ class NodriverSession:
         if loc:
             x, y, score = loc
             print(f"      🎯 模板匹配复选框 ({x}, {y}) score={score:.2f}")
-            if focus.get("hasFocus") is False:
-                self._click_x11(x, y)
-            else:
+            if not self._click_x11(x, y):
+                print("      ⚠️ X11 点击不可用，回退 CDP 点击")
                 self._click_viewport(x, y)
             return True
         print("      ⚠️ 深色模板未匹配到复选框，回退 nodriver verify_cf")
