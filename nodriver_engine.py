@@ -311,17 +311,48 @@ class NodriverSession:
                 pass
         return best
 
-    def _click_x11(self, x, y):
-        """Xvfb 下用 xdotool 真实点击，坐标由主窗口客户区原点换算。"""
+    def _viewport_origin(self):
+        """校准视口 (0,0) 对应的 X11 屏幕坐标，避开浏览器工具栏高度偏差。"""
         import subprocess
         try:
-            win = self._find_chrome_window()
-            if not win:
-                raise RuntimeError("未找到 Chrome X11 主窗口")
-            wid, ox, oy, ww, wh = win
+            self.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": "mouseMoved", "x": 0, "y": 0,
+            })
+            time.sleep(0.1)
+            out = subprocess.check_output(
+                ["xdotool", "getmouselocation", "--shell"], text=True, timeout=3
+            )
+            vals = dict(line.split("=", 1) for line in out.strip().splitlines() if "=" in line)
+            return int(vals["X"]), int(vals["Y"])
+        except Exception:
+            pass
+        try:
+            info = self.execute_script(
+                "({sx: window.screenX, sy: window.screenY, ow: window.outerWidth, "
+                "oh: window.outerHeight, iw: window.innerWidth, ih: window.innerHeight})"
+            )
+            if info:
+                return (int(info["sx"] + (info["ow"] - info["iw"]) / 2),
+                        int(info["sy"] + (info["oh"] - info["ih"])))
+        except Exception:
+            pass
+        return None
+
+    def _click_x11(self, x, y):
+        """Xvfb 下用 xdotool 真实点击，视口坐标经 CDP 校准换算为屏幕坐标。"""
+        import subprocess
+        try:
+            origin = self._viewport_origin()
+            if origin:
+                ox, oy = origin
+                src = "CDP校准"
+            else:
+                win = self._find_chrome_window()
+                if not win:
+                    raise RuntimeError("未找到 Chrome X11 主窗口")
+                wid, ox, oy, ww, wh = win
+                src = f"窗口原点 {ww}x{wh}"
             sx, sy = ox + int(x), oy + int(y)
-            subprocess.run(["xdotool", "windowactivate", "--sync", wid],
-                           timeout=3, stderr=subprocess.DEVNULL)
             x0, y0 = sx - 40, sy - 30
             for i in range(5):
                 subprocess.run(
@@ -334,7 +365,7 @@ class NodriverSession:
                            timeout=3, stderr=subprocess.DEVNULL)
             time.sleep(0.1)
             subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
-            print(f"      🖱️  X11 真实点击 ({sx}, {sy}) 主窗口={ww}x{wh} 原点=({ox},{oy})")
+            print(f"      🖱️  X11 真实点击 ({sx}, {sy}) 视口原点=({ox},{oy}) 来源={src}")
             return True
         except Exception as e:
             print(f"      ⚠️ X11 点击失败: {e}")
