@@ -262,13 +262,53 @@ class NodriverSession:
             return None
         return x + tpl.shape[1] // 2, y + tpl.shape[0] // 2, score
 
+    def _click_x11(self, x, y):
+        """Xvfb 下用 xdotool 真实点击，坐标由 xwininfo 客户区原点换算。"""
+        import subprocess
+        try:
+            out = subprocess.check_output(
+                ["xdotool", "search", "--onlyvisible", "--class", "chrome"],
+                text=True, timeout=3,
+            ).strip().splitlines()
+            wid = out[0]
+            info = subprocess.check_output(["xwininfo", "-id", wid], text=True, timeout=3)
+            vals = {}
+            for line in info.splitlines():
+                if "Absolute upper-left X:" in line:
+                    vals["X"] = int(line.split(":", 1)[1])
+                if "Absolute upper-left Y:" in line:
+                    vals["Y"] = int(line.split(":", 1)[1])
+            sx, sy = vals["X"] + int(x), vals["Y"] + int(y)
+            subprocess.run(["xdotool", "windowactivate", "--sync", wid],
+                           timeout=3, stderr=subprocess.DEVNULL)
+            subprocess.run(["xdotool", "mousemove", "--sync", str(sx), str(sy)],
+                           timeout=3, stderr=subprocess.DEVNULL)
+            time.sleep(0.1)
+            subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+            print(f"      🖱️  X11 真实点击 ({sx}, {sy}) 客户区原点=({vals['X']},{vals['Y']})")
+            return True
+        except Exception as e:
+            print(f"      ⚠️ X11 点击失败: {e}")
+            return False
+
     def uc_gui_click_captcha(self):
-        """模板匹配定位复选框后发 CDP 真实鼠标事件，兼容深色主题与 closed shadow DOM。"""
+        """模板匹配定位复选框后发真实鼠标事件，兼容深浅主题与 closed shadow DOM。"""
+        # Xvfb 下窗口可能未激活，CF 会忽略无焦点页面的点击
+        try:
+            self.execute_cdp_cmd("Page.bringToFront", {})
+            self.execute_script("window.focus()")
+        except Exception:
+            pass
+        focus = self.execute_script("({hasFocus: document.hasFocus(), vis: document.visibilityState})") or {}
+        print(f"      🪟 页面焦点: {focus}")
         loc = self._locate_checkbox()
         if loc:
             x, y, score = loc
             print(f"      🎯 模板匹配复选框 ({x}, {y}) score={score:.2f}")
-            self._click_viewport(x, y)
+            if focus.get("hasFocus") is False:
+                self._click_x11(x, y)
+            else:
+                self._click_viewport(x, y)
             return True
         print("      ⚠️ 深色模板未匹配到复选框，回退 nodriver verify_cf")
         try:
