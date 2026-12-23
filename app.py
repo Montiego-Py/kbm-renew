@@ -469,12 +469,6 @@ def login(sb, email=None, password=None) -> bool:
             sb.save_screenshot("login_load_fail.png")
             return False
 
-    # 若挑战帧仍未加载，按 UC 模式重新导航一次（避免普通 refresh 丢失 UC 补丁）
-    if not _has_challenge_frame(sb):
-        print("🔄 挑战帧未加载，重试导航...")
-        sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=15)
-        time.sleep(8)
-
     print("🍪 关闭可能的 Cookie 弹窗...")
     try:
         for btn in sb.find_elements("button"):
@@ -504,12 +498,24 @@ def login(sb, email=None, password=None) -> bool:
         time.sleep(1)
 
     if ts_found:
+        # 挑战 iframe 可能晚于隐藏 input 就绪，给足 30 秒加载时间
+        print("⏳ 等待 Turnstile 挑战帧加载...")
+        for i in range(30):
+            if _has_challenge_frame(sb) or sb.execute_script(_SOLVED_JS):
+                print(f"✅ 挑战帧已就绪（{i+1}s）")
+                break
+            time.sleep(1)
+        else:
+            print("⚠️ 30s 内挑战帧未加载，先输出资源加载诊断")
+            _diag_turnstile(sb, "挑战帧超时")
+
         if not handle_turnstile(sb):
             print("❌ 登录界面的 Turnstile 验证失败")
             sb.save_screenshot("login_turnstile_fail.png")
             return False
     else:
         print("ℹ️ 未检测到 Turnstile")
+        _diag_turnstile(sb, "无 widget")
 
     print("🖱️ 敲击回车提交表单...")
     sb.press_keys('input[name="password"]', '\n')
@@ -806,6 +812,18 @@ def renew_server(sb):
     _check_renew_result(sb)
 
 
+def _probe_cf_network(proxy_str):
+    """探测实际代理能否访问 Turnstile 资源，区分网络层与 CF 风控。"""
+    url = "https://challenges.cloudflare.com/turnstile/v0/api.js"
+    proxies = {"http": proxy_str, "https": proxy_str} if proxy_str else None
+    t0 = time.time()
+    try:
+        r = requests.get(url, proxies=proxies, timeout=15)
+        print(f"  🌐 CF api.js 探测: HTTP {r.status_code}, {len(r.content)} bytes, {time.time()-t0:.1f}s")
+    except Exception as e:
+        print(f"  ❌ CF api.js 探测失败 ({time.time()-t0:.1f}s): {e}")
+
+
 #  脚本执行入口 (可选代理)
 def main():
     print("#" * 25)
@@ -826,6 +844,7 @@ def main():
         sb_kwargs["proxy"] = proxy_str
     else:
         print("🌐 未使用代理，直连访问")
+    _probe_cf_network(sb_kwargs.get("proxy"))
 
     accounts = load_accounts()
     if not accounts:
