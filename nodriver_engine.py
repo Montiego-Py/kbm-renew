@@ -5,15 +5,35 @@
 
 import asyncio
 import json
+import os
+import socket
+import subprocess
+import tempfile
 import threading
 import time
+import urllib.request
 
 from nodriver import start as nd_start
+from nodriver.core.config import find_chrome_executable
 
 
 def _cdp_gen(method, params):
     result = yield {"method": method, "params": params or {}}
     return result
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _bypass_local_proxy():
+    """nodriver 内部用 urllib 访问 127.0.0.1，避免 HTTP_PROXY 把本地 CDP 请求代理走。"""
+    for key in ("no_proxy", "NO_PROXY"):
+        cur = os.environ.get(key, "")
+        if "127.0.0.1" not in cur:
+            os.environ[key] = (cur + "," if cur else "") + "127.0.0.1,localhost"
 
 
 class _Element:
@@ -45,23 +65,73 @@ class NodriverSession:
         self._thread.start()
         self._browser = None
         self._tab = None
+        self._proc = None
+        self._profile = None
 
     def _call(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
 
+    def _wait_devtools(self, port, timeout=30):
+        """自行启动 Chrome 后等待 CDP 端口就绪，不受 nodriver 2.75s 超时限制。"""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        url = f"http://127.0.0.1:{port}/json/version"
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._proc.poll() is not None:
+                out = ""
+                try:
+                    out = (self._proc.stdout.read() or "")[-2000:]
+                except Exception:
+                    pass
+                raise RuntimeError(f"Chrome 启动即退出: {out}")
+            try:
+                with opener.open(url, timeout=1) as r:
+                    json.loads(r.read())
+                return
+            except Exception:
+                time.sleep(0.5)
+        raise RuntimeError(f"Chrome {timeout}s 内未就绪 (CDP port={port})")
+
     def __enter__(self):
-        args = []
+        _bypass_local_proxy()
+        port = _free_port()
+        exe = find_chrome_executable()
+        self._profile = tempfile.mkdtemp(prefix="kb_nd_")
+        cmd = [
+            exe,
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={self._profile}",
+            "--remote-allow-origins=*",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-session-crashed-bubble",
+            "--password-store=basic",
+            "--disable-infobars",
+        ]
         if self._proxy:
-            args.append(f"--proxy-server={self._proxy}")
-        self._browser = self._call(
-            nd_start(headless=self._headless, browser_args=args, sandbox=False)
+            cmd.append(f"--proxy-server={self._proxy}")
+        if self._headless:
+            cmd.append("--headless=new")
+        print(f"  🚀 启动 Chrome (CDP port={port}, proxy={self._proxy or '直连'})")
+        self._proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
         )
+        self._wait_devtools(port)
+        self._browser = self._call(nd_start(host="127.0.0.1", port=port))
         self._tab = self._browser.main_tab
         return self
 
     def __exit__(self, *args):
         try:
             self._browser.stop()
+        except Exception:
+            pass
+        try:
+            if self._proc and self._proc.poll() is None:
+                self._proc.terminate()
+                self._proc.wait(timeout=5)
         except Exception:
             pass
         try:
