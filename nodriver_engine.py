@@ -312,46 +312,34 @@ class NodriverSession:
         return best
 
     def _viewport_origin(self):
-        """校准视口 (0,0) 对应的 X11 屏幕坐标，避开浏览器工具栏高度偏差。"""
+        """用主窗口几何与 innerHeight 差计算视口原点（CDP mouseMoved 不移动 X11 光标）。"""
         import subprocess
-        try:
-            self.execute_cdp_cmd("Input.dispatchMouseEvent", {
-                "type": "mouseMoved", "x": 0, "y": 0,
-            })
-            time.sleep(0.1)
-            out = subprocess.check_output(
-                ["xdotool", "getmouselocation", "--shell"], text=True, timeout=3
-            )
-            vals = dict(line.split("=", 1) for line in out.strip().splitlines() if "=" in line)
-            return int(vals["X"]), int(vals["Y"])
-        except Exception:
-            pass
+        win = self._find_chrome_window()
+        if not win:
+            return None
+        _, wx, wy, ww, wh = win
+        chrome_w, chrome_h = 0, 0
         try:
             info = self.execute_script(
-                "({sx: window.screenX, sy: window.screenY, ow: window.outerWidth, "
-                "oh: window.outerHeight, iw: window.innerWidth, ih: window.innerHeight})"
+                "({iw: window.innerWidth, ih: window.innerHeight})"
             )
-            if info:
-                return (int(info["sx"] + (info["ow"] - info["iw"]) / 2),
-                        int(info["sy"] + (info["oh"] - info["ih"])))
+            if info and info.get("iw") and info.get("ih"):
+                chrome_w = max(0, (ww - int(info["iw"])) // 2)
+                chrome_h = max(0, wh - int(info["ih"]))
         except Exception:
             pass
-        return None
+        print(f"      🪟 窗口几何: {ww}x{wh} 原点=({wx},{wy}) 工具栏={chrome_w}x{chrome_h}")
+        return wx + chrome_w, wy + chrome_h
 
     def _click_x11(self, x, y):
-        """Xvfb 下用 xdotool 真实点击，视口坐标经 CDP 校准换算为屏幕坐标。"""
+        """Xvfb 下用 xdotool 真实点击，视口坐标经窗口几何换算为屏幕坐标。"""
         import subprocess
         try:
             origin = self._viewport_origin()
-            if origin:
-                ox, oy = origin
-                src = "CDP校准"
-            else:
-                win = self._find_chrome_window()
-                if not win:
-                    raise RuntimeError("未找到 Chrome X11 主窗口")
-                wid, ox, oy, ww, wh = win
-                src = f"窗口原点 {ww}x{wh}"
+            if not origin:
+                raise RuntimeError("未找到 Chrome X11 主窗口")
+            ox, oy = origin
+            src = "窗口几何"
             sx, sy = ox + int(x), oy + int(y)
             x0, y0 = sx - 40, sy - 30
             for i in range(5):
