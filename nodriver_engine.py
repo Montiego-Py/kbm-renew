@@ -262,15 +262,39 @@ class NodriverSession:
             return None
         return x + tpl.shape[1] // 2, y + tpl.shape[0] // 2, score
 
+    def _find_chrome_window(self):
+        """按 Chrome PID 精确定位 X11 窗口，避免 WM_CLASS 名称差异。"""
+        import subprocess
+        try:
+            if self._proc and self._proc.pid:
+                out = subprocess.check_output(
+                    ["xdotool", "search", "--onlyvisible", "--pid", str(self._proc.pid)],
+                    text=True, timeout=3,
+                ).strip().splitlines()
+                if out:
+                    return out[-1]
+        except Exception:
+            pass
+        for args in (["--class", "chrome"], ["--class", "Google-chrome"],
+                     ["--class", "chromium"], ["--name", "KataBump"]):
+            try:
+                out = subprocess.check_output(
+                    ["xdotool", "search", "--onlyvisible"] + args,
+                    text=True, timeout=3,
+                ).strip().splitlines()
+                if out:
+                    return out[0]
+            except Exception:
+                pass
+        return None
+
     def _click_x11(self, x, y):
         """Xvfb 下用 xdotool 真实点击，坐标由 xwininfo 客户区原点换算。"""
         import subprocess
         try:
-            out = subprocess.check_output(
-                ["xdotool", "search", "--onlyvisible", "--class", "chrome"],
-                text=True, timeout=3,
-            ).strip().splitlines()
-            wid = out[0]
+            wid = self._find_chrome_window()
+            if not wid:
+                raise RuntimeError("未找到 Chrome X11 窗口")
             info = subprocess.check_output(["xwininfo", "-id", wid], text=True, timeout=3)
             vals = {}
             for line in info.splitlines():
