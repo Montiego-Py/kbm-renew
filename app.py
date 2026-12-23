@@ -4,7 +4,8 @@
 import os
 import time
 import requests
-from seleniumbase import SB
+from urllib.parse import urlparse
+from playwright.sync_api import sync_playwright
 
 # 从环境变量获取账号密码和 TG 配置
 EMAIL        = os.environ.get("KATABUMP_EMAIL") or ""    # 登录邮箱(单账号模式)
@@ -166,191 +167,116 @@ _TS_RECT_JS = """
 })()
 """
 
-# ===== 自动续期相关 =====
+# ===== Playwright 通用工具 =====
 
-# 在模态框内查找 iframe 并展开，返回点击坐标
-_ALTCHA_EXPAND_JS = """
-(function() {
-    var modal = document.querySelector('div.modal.show') || document;
-    var iframes = modal.querySelectorAll('iframe');
-    for (var i = 0; i < iframes.length; i++) {
-        var r = iframes[i].getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) {
-            iframes[i].style.width  = '300px';
-            iframes[i].style.height = '150px';
-            iframes[i].style.minWidth  = '300px';
-            iframes[i].style.minHeight = '150px';
-            iframes[i].style.visibility = 'visible';
-            iframes[i].style.opacity = '1';
-            var el = iframes[i];
-            for (var j = 0; j < 10; j++) {
-                el = el.parentElement;
-                if (!el) break;
-                el.style.overflow = 'visible';
-            }
-            var r2 = iframes[i].getBoundingClientRect();
-            return { cx: Math.round(r2.x + 30), cy: Math.round(r2.y + r2.height / 2) };
-        }
-    }
-    return null;
-})()
-"""
+def _find(page, selector, timeout=8000):
+    """按选择器等待并返回第一个元素（locator）。"""
+    loc = page.locator(selector).first
+    loc.wait_for(state="attached", timeout=timeout)
+    return loc
 
-# 检测 ALTCHA 是否已验证通过
-_ALTCHA_SOLVED_JS = """
-(function(){
-    var modal = document.querySelector('div.modal.show') || document;
-    // hidden input 有值
-    var inputs = modal.querySelectorAll('input[type="hidden"]');
-    for (var i = 0; i < inputs.length; i++) {
-        var n = (inputs[i].name || '').toLowerCase();
-        if ((n.includes('altcha') || n.includes('captcha')) &&
-            inputs[i].value && inputs[i].value.length > 20) return true;
-    }
-    // checkbox 变为 disabled
-    var cbs = modal.querySelectorAll('input[type="checkbox"]');
-    for (var j = 0; j < cbs.length; j++) {
-        if (cbs[j].disabled) return true;
-    }
-    // widget data-state 属性
-    var w = modal.querySelector('[data-state="verified"],.altcha--verified,.altcha-verified');
-    if (w) return true;
-    return false;
-})()
-"""
 
-#  底层输入工具
-def js_fill_input(sb, selector: str, text: str):
-    safe_text = text.replace('\\', '\\\\').replace('"', '\\"')
-    sb.execute_script(f"""
-    (function(){{
-        var el = document.querySelector('{selector}');
+def _native_fill(page, selector, text):
+    """用原生 setter 填写输入框，绕过前端框架的值绑定。"""
+    safe = text.replace('\\', '\\\\').replace('"', '\\"')
+    page.evaluate("""
+    (function(){
+        var el = document.querySelector('%s');
         if (!el) return;
-        var nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-        if (nativeInputValueSetter) {{
-            nativeInputValueSetter.call(el, "{safe_text}");
-        }} else {{
-            el.value = "{safe_text}";
-        }}
-        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-    }})()
-    """)
+        var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+        setter.call(el, "%s");
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    })()
+    """ % (selector, safe))
 
-#  人机验证处理（CDP 视口坐标点击，内置浏览器实测可过盾）
-def _click_turnstile(sb) -> bool:
+
+def _eval(page, expr, default=None):
+    try:
+        v = page.evaluate(expr)
+        return default if v is None else v
+    except Exception:
+        return default
+
+
+def _token_len(page):
+    return _eval(page, _TOKEN_JS, 0) or 0
+
+
+def _solved(page):
+    return bool(_eval(page, _SOLVED_JS, False))
+
+
+def _click_turnstile(page) -> bool:
     """用视口坐标点击 Turnstile 复选框（内置浏览器实测 widget 左上角 +25,+35 可过盾）。
-    与 Playwright cua.click 同一机制：CDP Input.dispatchMouseEvent 直接传视口坐标，
-    不走 xdotool 的屏幕坐标/框架高换算。UC 模式下经 webdriver 发 CDP 输入事件会
-    静默断连，点击后需重连恢复会话。"""
-    rect = sb.execute_script(_TS_RECT_JS)
+    Playwright 的 page.mouse.click 与内置浏览器 cua.click 同一机制，直接传视口坐标，
+    不会像 SeleniumBase UC 模式那样断连，可反复点击。"""
+    rect = _eval(page, _TS_RECT_JS)
     if not rect or not rect.get("w"):
         print("  ⚠️ 未定位到 .cf-turnstile widget")
         return False
-
-    # 内置浏览器实测：widget 左上角偏移 (+25.5, +35.2) 一击即过
-    vx = rect["x"] + 25
-    vy = rect["y"] + 35
-    print(f"  🖱️ CDP 视口坐标点击 ({vx:.0f},{vy:.0f}) "
+    vx, vy = rect["x"] + 25, rect["y"] + 35
+    print(f"  🖱️ 视口坐标点击 ({vx:.0f},{vy:.0f}) "
           f"widget=({rect['x']:.0f},{rect['y']:.0f}) {rect['w']:.0f}x{rect['h']:.0f}")
     try:
-        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mouseMoved", "x": vx, "y": vy,
-        })
-        time.sleep(0.1)
-        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mousePressed", "x": vx, "y": vy,
-            "button": "left", "clickCount": 1,
-        })
-        time.sleep(0.05)
-        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mouseReleased", "x": vx, "y": vy,
-            "button": "left", "clickCount": 1,
-        })
+        page.mouse.click(vx, vy)
+        return True
     except Exception as e:
-        print(f"  ⚠️ CDP 点击异常: {e}")
+        print(f"  ⚠️ 点击异常: {e}")
         return False
 
-    # UC 模式下经 webdriver 发 CDP 输入事件会静默断连（execute_script 返回 None），
-    # 判断到断连后重连恢复会话，后续才能读到 token 判断结果
-    time.sleep(1)
-    try:
-        probe = sb.execute_script(_TOKEN_JS)
-    except Exception:
-        probe = None
-    if probe is None:
-        print("  🔌 检测到断连，重连恢复会话...")
-        try:
-            sb.reconnect()
-            time.sleep(1)
-        except Exception as e:
-            print(f"  ⚠️ 重连异常: {e}")
-    return True
 
-
-def handle_turnstile(sb) -> bool:
+def handle_turnstile(page) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     time.sleep(2)
 
-    # 检查是否已静默通过
-    if sb.execute_script(_SOLVED_JS):
+    if _solved(page):
         print("✅ 已静默通过")
         return True
 
     # 尝试展开 Turnstile（防止被父容器 overflow:hidden 裁剪）
     for _ in range(3):
-        try: sb.execute_script(_EXPAND_JS)
-        except Exception: pass
+        try:
+            page.evaluate(_EXPAND_JS)
+        except Exception:
+            pass
         time.sleep(0.5)
 
-    print(f"  🔎 诊断: tokenLen={sb.execute_script(_TOKEN_JS)} "
-          f"widget={sb.execute_script(_TS_RECT_JS)} url={sb.get_current_url()}")
+    print(f"  🔎 诊断: tokenLen={_token_len(page)} widget={_eval(page, _TS_RECT_JS)}")
 
-    for attempt in range(6):
-        if sb.execute_script(_SOLVED_JS):
+    # 过盾有随机性，最多点 10 次，每次点击后轮询 token
+    for attempt in range(10):
+        if _solved(page):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
-        # 全部用 CDP 视口坐标点击（内置浏览器实测可过盾），内置方法兜底
-        if attempt < 5:
-            print(f"🖱️ 第 {attempt + 1} 次点击 Turnstile（CDP 视口坐标）...")
-            clicked = _click_turnstile(sb)
-            print(f"  🔎 点击已发出={clicked}")
-        else:
-            print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
-            try:
-                result = sb.uc_gui_click_captcha()
-                print(f"  🔎 内置方法返回={result}")
-            except Exception as e:
-                print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
+        print(f"🖱️ 第 {attempt + 1} 次点击 Turnstile...")
+        _click_turnstile(page)
 
-        # 等待验证结果（最多 8 秒）
         for _ in range(16):
             time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
+            if _solved(page):
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
 
-        print(f"  🔎 第 {attempt + 1} 次后: tokenLen={sb.execute_script(_TOKEN_JS)} "
-              f"url={sb.get_current_url()}")
-        print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
+        print(f"  🔎 第 {attempt + 1} 次后: tokenLen={_token_len(page)} url={page.url}")
 
-    print("  ❌ Turnstile 6 次均失败")
+    print("  ❌ Turnstile 10 次均失败")
     return False
 
-#  账户登录
-def login(sb, email=None, password=None) -> bool:
+
+def login(page, email=None, password=None) -> bool:
     email = email or EMAIL
     password = password or PASSWORD
     print(f"🌐 打开登录页面: {BASE_URL}/auth/login")
-    sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
+    page.goto(BASE_URL + "/auth/login", wait_until="domcontentloaded", timeout=60000)
     time.sleep(8)
 
     # 先等待 Cloudflare 验证通过（最多等 30 秒）
     print("⏳ 等待 Cloudflare 验证通过...")
     cf_passed = False
     for i in range(30):
-        page_src = sb.get_page_source() or ""
+        page_src = page.content() or ""
         if 'input[name="email"]' in page_src.lower() or 'name="email"' in page_src.lower():
             cf_passed = True
             print(f"✅ Cloudflare 验证已通过（{i+1}s）")
@@ -360,104 +286,102 @@ def login(sb, email=None, password=None) -> bool:
         print("⚠️ Cloudflare 验证可能未通过，继续尝试...")
 
     try:
-        sb.wait_for_element('input[type="email"]', timeout=15)
+        page.wait_for_selector('input[type="email"]', timeout=15000)
     except Exception:
-        # 尝试大写选择器作为后备
         try:
-            sb.wait_for_element('input[type="Email"]', timeout=5)
+            page.wait_for_selector('input[type="Email"]', timeout=5000)
         except Exception:
             print("❌ 页面未加载出登录表单")
-            cur_url = sb.get_current_url()
-            page_title = sb.get_title() or ""
+            cur_url = page.url
+            page_title = page.title() or ""
             print(f"  当前 URL: {cur_url}")
             print(f"  当前标题: {page_title}")
-            sb.save_screenshot("login_load_fail.png")
+            page.screenshot(path="login_load_fail.png")
             send_tg_photo("login_load_fail.png", f"❌ 登录页未加载出表单\nURL: {cur_url}\n标题: {page_title}")
             return False
 
     print("🍪 关闭可能的 Cookie 弹窗...")
     try:
-        for btn in sb.find_elements("button"):
-            if "Accept" in (btn.text or ""):
+        for btn in page.locator("button").all():
+            if "Accept" in (btn.inner_text() or ""):
                 btn.click()
                 time.sleep(0.5)
                 break
     except Exception:
         pass
 
-    print(f"📧 填写邮箱...")
-    js_fill_input(sb, 'input[type="email"]', email)
+    print("📧 填写邮箱...")
+    _native_fill(page, 'input[type="email"]', email)
     time.sleep(1)
-    
+
     print("🔑 填写密码...")
-    js_fill_input(sb, 'input[type="password"]', password)
+    _native_fill(page, 'input[type="password"]', password)
     time.sleep(3)
 
     # 等待 Turnstile 验证框出现（最多 10 秒）
     print("⏳ 等待 Turnstile 验证框出现...")
     ts_found = False
     for i in range(10):
-        if sb.execute_script(_EXISTS_JS):
+        if _eval(page, _EXISTS_JS, False):
             ts_found = True
             print(f"✅ 检测到 Turnstile（{i+1}s）")
             break
         time.sleep(1)
 
     if ts_found:
-        if not handle_turnstile(sb):
+        if not handle_turnstile(page):
             print("❌ 登录界面的 Turnstile 验证失败")
-            sb.save_screenshot("login_turnstile_fail.png")
+            page.screenshot(path="login_turnstile_fail.png")
             send_tg_photo("login_turnstile_fail.png", "❌ Turnstile 验证失败（登录页）")
             return False
     else:
         print("ℹ️ 未检测到 Turnstile")
 
     print("🖱️ 敲击回车提交表单...")
-    sb.press_keys('input[name="password"]', '\n')
+    page.locator('input[name="password"]').press("Enter")
 
     print("⏳ 等待登录跳转...")
     for _ in range(12):
         time.sleep(1)
-        cur_url = sb.get_current_url().split('?')[0].lower()
-        page_title = sb.get_title() or ""
+        cur_url = page.url.split('?')[0].lower()
+        page_title = page.title() or ""
         if cur_url.startswith(f"{BASE_URL}/dashboard") or "Dashboard | KataBump" in page_title.lower():
             break
 
-    cur_url = sb.get_current_url().split('?')[0].lower()
-    page_title = sb.get_title() or ""
+    cur_url = page.url.split('?')[0].lower()
+    page_title = page.title() or ""
     if cur_url.startswith(f"{BASE_URL}/dashboard") or "Dashboard | KataBump" in page_title.lower():
-        print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {page_title})")
+        print(f"✅ 登录成功！(URL: {page.url}, Title: {page_title})")
         return True
-        
-    print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {page_title})")
-    sb.save_screenshot("login_failed.png")
-    send_tg_photo("login_failed.png", f"❌ 登录失败，未跳转到账户页\nURL: {sb.get_current_url()}\n标题: {page_title}")
+
+    print(f"❌ 登录失败，页面未跳转到账户页。(URL: {page.url}, Title: {page_title})")
+    page.screenshot(path="login_failed.png")
+    send_tg_photo("login_failed.png", f"❌ 登录失败，未跳转到账户页\nURL: {page.url}\n标题: {page_title}")
     return False
+
 
 # ===== 自动续期流程 =====
 
-def _read_alert(sb):
+def _read_alert(page):
     """读取页面第一个 Bootstrap alert 的文本，找不到返回空串"""
     try:
-        el = sb.find_element("div.alert", timeout=4)
-        return (el.text or "").strip()
+        loc = _find(page, "div.alert", timeout=4000)
+        return (loc.inner_text() or "").strip()
     except Exception:
         return ""
 
 
-def _goto_server_detail(sb) -> bool:
+def _goto_server_detail(page) -> bool:
     """在 Dashboard 首页查找并点击 See 进入服务器详情页"""
     print("\n🖥️  正在进入服务器续期页...")
     time.sleep(5)
 
-    # 检查页面顶部是否已有"还无法续期"全局提示
-    alert_text = _read_alert(sb)
+    alert_text = _read_alert(page)
     if alert_text and "can't renew" in alert_text.lower():
         print(f"ℹ️  页面顶部提示: {alert_text}")
         send_tg_message("ℹ️", "⚠️ 未到续期时间", alert_text)
         return False
 
-    # 多种选择器尝试查找 See 链接
     selectors = [
         'a[href*="/servers/edit?id="]',
         'td a[href*="/servers/edit"]',
@@ -468,18 +392,17 @@ def _goto_server_detail(sb) -> bool:
     see_link = None
     for sel in selectors:
         try:
-            see_link = sb.find_element(sel, timeout=8)
+            see_link = _find(page, sel, timeout=8000)
             print(f"✅ 通过选择器找到链接: {sel}")
             break
         except Exception:
             continue
 
-    # 选择器全部失败，尝试通过文本内容查找
     if see_link is None:
         print("⚠️ 选择器未命中，尝试文本匹配...")
         try:
-            for a in sb.find_elements("a"):
-                if (a.text or "").strip().lower() == "see":
+            for a in page.locator("a").all():
+                if (a.inner_text() or "").strip().lower() == "see":
                     see_link = a
                     print("✅ 通过文本 'See' 找到链接")
                     break
@@ -487,46 +410,46 @@ def _goto_server_detail(sb) -> bool:
             pass
 
     if see_link is None:
-        # 打印调试信息帮助排查
-        cur_url = sb.get_current_url()
-        title = sb.get_title() or ""
-        print(f"❌ 未找到 'See' 链接")
+        cur_url = page.url
+        title = page.title() or ""
+        print("❌ 未找到 'See' 链接")
         print(f"当前 URL: {cur_url}")
         print(f"页面标题: {title}")
         try:
-            links = sb.find_elements("a")
+            links = page.locator("a").all()
             print(f"     页面共 {len(links)} 个链接:")
             for a in links[:20]:
                 href = a.get_attribute("href") or ""
-                txt  = (a.text or "").strip()[:30]
+                txt = (a.inner_text() or "").strip()[:30]
                 if href:
                     print(f"       - [{txt}] -> {href}")
         except Exception:
             pass
-        sb.save_screenshot("servers_page_fail.png")
+        page.screenshot(path="servers_page_fail.png")
         send_tg_photo("servers_page_fail.png", "❌ 未找到服务器详情页入口")
         return False
 
     print("🖱️  点击 'See' 进入服务器详情页...")
     see_link.click()
     time.sleep(5)
-    print(f"📄 当前页面: {sb.get_current_url()}")
+    print(f"📄 当前页面: {page.url}")
     return True
 
 
-def _open_renew_modal(sb) -> bool:
+def _open_renew_modal(page) -> bool:
     """滚动到 Renew 按钮并点击，打开模态框"""
     print("\n🔄 查找 Renew 按钮...")
+    renew_btn = None
     try:
-        renew_btn = sb.find_element('button[data-bs-target="#renew-modal"]', timeout=10)
+        renew_btn = _find(page, 'button[data-bs-target="#renew-modal"]', timeout=10000)
     except Exception:
         try:
-            renew_btn = sb.find_element('button.btn.btn-outline-primary', timeout=5)
+            renew_btn = _find(page, 'button.btn.btn-outline-primary', timeout=5000)
         except Exception:
             print("  ❌ 未找到 Renew 按钮")
             return False
 
-    sb.execute_script("""
+    page.evaluate("""
         (function(){
             var btn = document.querySelector('button[data-bs-target="#renew-modal"]')
                      || document.querySelector('button.btn.btn-outline-primary');
@@ -539,7 +462,7 @@ def _open_renew_modal(sb) -> bool:
     time.sleep(3)
 
     try:
-        sb.find_element('div.modal.show', timeout=5)
+        _find(page, 'div.modal.show', timeout=5000)
         print("✅ Renew 模态框已弹出")
         return True
     except Exception:
@@ -547,113 +470,14 @@ def _open_renew_modal(sb) -> bool:
         return False
 
 
-# def _solve_altcha(sb) -> bool:
-#     """处理 ALTCHA 人机验证"""
-#     print("\n🔐 处理 ALTCHA 人机验证...")
-#     time.sleep(2)
-#
-#     # 先检查是否已自动通过
-#     if sb.execute_script(_ALTCHA_SOLVED_JS):
-#         print("✅ ALTCHA 已自动通过")
-#         return True
-#
-#     # 展开模态框内 iframe 并获取坐标
-#     coords = None
-#     try:
-#         coords = sb.execute_script(_ALTCHA_EXPAND_JS)
-#     except Exception:
-#         pass
-#
-#     if coords:
-#         print(f"  📍 找到模态框内 iframe 坐标: ({coords['cx']}, {coords['cy']})")
-#
-#     # 最多尝试 3 轮
-#     for attempt in range(3):
-#         if sb.execute_script(_ALTCHA_SOLVED_JS):
-#             print(f"✅ ALTCHA 验证通过（第 {attempt + 1} 轮）")
-#             return True
-#
-#         # 策略 1: xdotool 物理点击 iframe 坐标
-#         if coords:
-#             try:
-#                 wi = sb.execute_script(_WININFO_JS)
-#             except Exception:
-#                 wi = {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
-#             bar = wi["oh"] - wi["ih"]
-#             ax  = coords["cx"] + wi["sx"]
-#             ay  = coords["cy"] + wi["sy"] + bar
-#             print(f"🖱️  ALTCHA点击复选框  ({ax}, {ay})")
-#             _xdotool_click(ax, ay)
-#
-#         # 策略 2: SeleniumBase 原生点击模态框内 iframe 元素
-#         try:
-#             iframes = sb.find_elements('div.modal.show iframe')
-#             for iframe in iframes:
-#                 try:
-#                     iframe.click()
-#                     print("🖱️  SeleniumBase 点击模态框 iframe")
-#                 except Exception:
-#                     pass
-#         except Exception:
-#             pass
-#
-#         # 策略 3: JS 遍历模态框内所有可点击元素
-#         sb.execute_script("""
-#             (function(){
-#                 var modal = document.querySelector('div.modal.show');
-#                 if (!modal) return;
-#                 // 点击 iframe
-#                 var iframes = modal.querySelectorAll('iframe');
-#                 for (var i = 0; i < iframes.length; i++) {
-#                     iframes[i].click();
-#                     iframes[i].dispatchEvent(new MouseEvent('click', {bubbles:true}));
-#                 }
-#                 // 点击含 checkbox 的 label
-#                 var labels = modal.querySelectorAll('label');
-#                 for (var j = 0; j < labels.length; j++) {
-#                     var txt = (labels[j].textContent || '').toLowerCase();
-#                     if (txt.includes('robot') || txt.includes('captcha') || txt.includes('verify'))
-#                         labels[j].click();
-#                 }
-#                 // 点击 checkbox
-#                 var cbs = modal.querySelectorAll('input[type="checkbox"]');
-#                 for (var k = 0; k < cbs.length; k++) {
-#                     if (!cbs[k].disabled) {
-#                         cbs[k].click();
-#                         cbs[k].dispatchEvent(new MouseEvent('click', {bubbles:true}));
-#                     }
-#                 }
-#             })()
-#         """)
-#
-#         # 等待验证结果
-#         for _ in range(6):
-#             time.sleep(1)
-#             if sb.execute_script(_ALTCHA_SOLVED_JS):
-#                 print(f"✅ ALTCHA 验证通过（第 {attempt + 1} 轮）")
-#                 return True
-#
-#         print(f"  ⚠️ 第 {attempt + 1} 轮未通过，重试...")
-#         # 重新获取坐标（iframe 可能已重新渲染）
-#         try:
-#             new_coords = sb.execute_script(_ALTCHA_EXPAND_JS)
-#             if new_coords:
-#                 coords = new_coords
-#         except Exception:
-#             pass
-#
-#     print("  ❌ ALTCHA 3 轮均失败")
-#     return False
-
-
-def _submit_renew(sb):
+def _submit_renew(page):
     """点击模态框内的 Renew 提交按钮"""
     print("🖱️  点击模态框中的 Renew 按钮...")
     try:
-        submit = sb.find_element('div.modal-footer button.btn.btn-primary', timeout=10)
+        submit = _find(page, 'div.modal-footer button.btn.btn-primary', timeout=10000)
         submit.click()
     except Exception:
-        sb.execute_script("""
+        page.evaluate("""
             (function(){
                 var m = document.querySelector('button.btn.btn-primary');
                 if (!m) return;
@@ -665,20 +489,20 @@ def _submit_renew(sb):
     time.sleep(8)
 
 
-def _check_renew_result(sb):
+def _check_renew_result(page):
     """读取页面 alert 提示，判断续期结果并推送 TG 通知"""
     print("\n📋 检查续期结果...")
-    alert_text = _read_alert(sb)
+    alert_text = _read_alert(page)
     if not alert_text:
         time.sleep(3)
-        alert_text = _read_alert(sb)
+        alert_text = _read_alert(page)
 
     if alert_text:
         print(f"📩 页面提示: {alert_text}")
         low = alert_text.lower()
         if "can't renew" in low or "unable" in low:
             send_tg_message("⏳", "未到续期时间", alert_text)
-        elif any(kw in low for kw in ( "renewed", "success", "extended")):
+        elif any(kw in low for kw in ("renewed", "success", "extended")):
             send_tg_message("✅", "续期成功", alert_text)
         else:
             send_tg_message("ℹ️", "续期操作已执行", alert_text)
@@ -687,44 +511,52 @@ def _check_renew_result(sb):
         send_tg_message("ℹ️", "续期操作已执行", "未检测到明确提示")
 
 
-def renew_server(sb):
-    """登录成功后调用：自动进入详情页 -> Renew -> ALTCHA -> 提交"""
+def renew_server(page):
+    """登录成功后调用：自动进入详情页 -> Renew -> 提交"""
     print("\n" + "#" * 25)
     print("  开始自动续期流程")
     print("#" * 25)
 
-    if not _goto_server_detail(sb):
+    if not _goto_server_detail(page):
         return
-
-    if not _open_renew_modal(sb):
+    if not _open_renew_modal(page):
         return
+    _submit_renew(page)
+    _check_renew_result(page)
 
-    # altcha_ok = _solve_altcha(sb)
-    # if not altcha_ok:
-    #     print("⚠️ ALTCHA 验证未通过，仍尝试提交 Renew...")
 
-    _submit_renew(sb)
-    _check_renew_result(sb)
+def _parse_proxy(proxy_str):
+    """把 http://user:pass@host:port 解析成 Playwright proxy 配置。"""
+    try:
+        p = urlparse(proxy_str)
+        if not p.hostname:
+            return None
+        host = f"{p.hostname}:{p.port}" if p.port else p.hostname
+        cfg = {"server": f"{p.scheme}://{host}"}
+        if p.username:
+            cfg["username"] = p.username
+        if p.password:
+            cfg["password"] = p.password
+        return cfg
+    except Exception:
+        return None
 
 
 #  脚本执行入口 (可选代理)
 def main():
     print("#" * 25)
-    print("   katabump 自动登录续期")
+    print("   katabump 自动登录续期 (Playwright)")
     print("#" * 25)
 
-    # 过盾代理配置: HTTP_PROXY(兼容旧版 secret) > PROXY_SERVER(本地) > sing-box 默认
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     http_proxy = (os.environ.get("HTTP_PROXY", "").strip()
                   or os.environ.get("http_proxy", "").strip())
     proxy_str = (os.environ.get("PROXY_SERVER", "").strip()
                  or http_proxy
                  or "http://127.0.0.1:1081")
-    sb_kwargs = {"uc": True, "headless": False}
-
-    if IS_PROXY or http_proxy:
+    proxy_cfg = _parse_proxy(proxy_str) if (IS_PROXY or http_proxy) else None
+    if proxy_cfg:
         print(f"🔗 挂载代理: {proxy_str}")
-        sb_kwargs["proxy"] = proxy_str
     else:
         print("🌐 未使用代理，直连访问")
 
@@ -734,25 +566,43 @@ def main():
         return
 
     print(f"📋 共 {len(accounts)} 个账号待续期")
-    for idx, acct in enumerate(accounts, 1):
-        global CURRENT_EMAIL
-        CURRENT_EMAIL = acct["email"]
-        print("\n" + "=" * 30)
-        print(f"📧 账号 {idx}/{len(accounts)}: {acct['email']}")
-        print("=" * 30)
+    headless = os.environ.get("HEADLESS", "false").lower() == "true"
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            headless=headless,
+            proxy=proxy_cfg,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        try:
+            for idx, acct in enumerate(accounts, 1):
+                global CURRENT_EMAIL
+                CURRENT_EMAIL = acct["email"]
+                print("\n" + "=" * 30)
+                print(f"📧 账号 {idx}/{len(accounts)}: {acct['email']}")
+                print("=" * 30)
 
-        with SB(**sb_kwargs) as sb:
-            try:
-                sb.open("https://api.ip.sb/ip")
-                print(f"📍  当前出口IP: {sb.get_text('body')}")
-            except Exception:
-                pass
+                ctx = browser.new_context(viewport={"width": 1280, "height": 720})
+                ctx.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                )
+                try:
+                    page = ctx.new_page()
+                    try:
+                        page.goto("https://api.ip.sb/ip", wait_until="domcontentloaded", timeout=30000)
+                        print(f"📍  当前出口IP: {page.locator('body').inner_text()}")
+                    except Exception:
+                        pass
 
-            if login(sb, acct["email"], acct["password"]):
-                renew_server(sb)   # 登录成功后自动续期
-            else:
-                print(f"\n❌ 账号 {acct['email']} 登录失败，终止后续续期操作。")
-                send_tg_message("❌", "登录失败", "未知")
+                    if login(page, acct["email"], acct["password"]):
+                        renew_server(page)
+                    else:
+                        print(f"\n❌ 账号 {acct['email']} 登录失败，终止后续续期操作。")
+                        send_tg_message("❌", "登录失败", "未知")
+                finally:
+                    ctx.close()
+        finally:
+            browser.close()
+
 
 if __name__ == "__main__":
     main()
