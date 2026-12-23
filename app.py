@@ -115,12 +115,11 @@ _TURNSTILE_HOOK = r"""
           if (!cb) return false;
           const r = cb.getBoundingClientRect();
           if (r.width > 0 && r.height > 0 && window.innerWidth > 0 && window.innerHeight > 0) {
-            window.parent.postMessage({
-              __kbTurnstileRatio: {
-                xRatio: (r.left + r.width / 2) / window.innerWidth,
-                yRatio: (r.top + r.height / 2) / window.innerHeight
-              }
-            }, '*');
+            window.__turnstile_data = {
+              xRatio: (r.left + r.width / 2) / window.innerWidth,
+              yRatio: (r.top + r.height / 2) / window.innerHeight
+            };
+            window.parent.postMessage({ __kbTurnstileRatio: window.__turnstile_data }, '*');
             return true;
           }
         } else {
@@ -167,81 +166,6 @@ _SOLVED_JS = """
     var i = document.querySelector('input[name="cf-turnstile-response"]');
     return !!(i && i.value && i.value.length > 20);
 })()
-"""
-
-# Turnstile 客户端错误码族（参考 Cloudflare 官方文档，300*/600* 后几位为内部用）
-_TS_ERROR_FAMILIES = {
-    "100": "初始化失败（自动化设备可能被拒）",
-    "102": "网络/挑战响应异常",
-    "103": "浏览器兼容性或扩展干扰",
-    "110": "站点配置/超时问题",
-    "120": "挑战脚本加载或 CDN 不可用",
-    "200": "widget 状态或时钟缓存问题",
-    "300": "通用挑战失败：检测到机器人行为（IP/指纹）",
-    "400": "客户端配置错误",
-    "600": "通用挑战失败：检测到机器人行为（IP/指纹）",
-}
-
-_TS_ERROR_CODES = {
-    "110420": "触发限流",
-    "110600": "挑战超时",
-    "110620": "交互超时（未及时点击）",
-    "200100": "时钟或缓存问题",
-    "200500": "挑战 iframe 加载失败",
-}
-
-_TS_STATE_JS = """
-(function(){
-    var i = document.querySelector('input[name="cf-turnstile-response"]');
-    var w = document.querySelector('.cf-turnstile');
-    var iframes = [];
-    document.querySelectorAll('iframe').forEach(function(f){
-        iframes.push({
-            src: (f.src || '').slice(0, 140),
-            srcdoc: (f.getAttribute('srcdoc') || '').slice(0, 80),
-            html: (f.outerHTML || '').slice(0, 220)
-        });
-    });
-    var cfRes = performance.getEntriesByType('resource')
-        .filter(function(e){ return e.name.indexOf('challenges.cloudflare.com') >= 0; })
-        .map(function(e){
-            return {url: e.name.slice(0, 140), status: e.responseStatus, size: e.transferSize, ms: Math.round(e.duration)};
-        });
-    return {
-        tokenLen: i && i.value ? i.value.length : 0,
-        hasInput: !!i,
-        sitekey: w ? w.getAttribute('data-sitekey') : null,
-        size: w ? w.getAttribute('data-size') : null,
-        turnstileType: typeof window.turnstile,
-        widgetHtml: w ? (w.outerHTML || '').slice(0, 300) : null,
-        iframes: iframes,
-        cfResources: cfRes,
-        resErrors: window.__kbResErrors || [],
-        tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        lang: navigator.language,
-        url: location.href
-    };
-})()
-"""
-
-# 导航前注入：记录 iframe/script 资源加载失败，CF 未发 Timing-Allow-Origin 时 status 恒为 0，需靠该事件判定
-_TS_TRACE_INIT_JS = """
-(function(){
-    window.__kbResErrors = window.__kbResErrors || [];
-    window.addEventListener('error', function(e){
-        var t = e.target;
-        if (t && (t.tagName === 'IFRAME' || t.tagName === 'SCRIPT')) {
-            window.__kbResErrors.push(t.tagName + ':' + (t.src || '').slice(0, 160));
-        }
-    }, true);
-})()
-"""
-
-_TS_IFRAME_DUMP_JS = """
-JSON.stringify({
-    text: document.body ? document.body.innerText.slice(0, 2000) : '',
-    html: document.documentElement ? document.documentElement.outerHTML.slice(0, 20000) : ''
-})
 """
 
 # ===== 自动续期相关 =====
@@ -315,216 +239,72 @@ def js_fill_input(sb, selector: str, text: str):
     }})()
     """)
 
-def _explain_ts_error(code):
-    """把 Turnstile 客户端错误码解释成可读原因。"""
-    hint = _TS_ERROR_CODES.get(code) or _TS_ERROR_FAMILIES.get(code[:3], "未收录的错误码族")
-    return f"{code} → {hint}"
-
-
-def _cdp_frames(sb):
-    """经 CDP 取完整帧树（含 shadow DOM 与跨域子帧）。"""
+def find_turnstile_target(sb):
+    """返回 closed shadow DOM 内复选框在顶层视口的精确坐标 (x, y)。"""
     try:
-        tree = sb.execute_cdp_cmd("Page.getFrameTree", {})
-        frames = []
-
-        def _walk(node):
-            f = node.get("frame") or {}
-            frames.append(f)
-            for child in node.get("childFrames") or []:
-                _walk(child)
-
-        _walk(tree.get("frameTree", {}))
-        return frames
-    except Exception as e:
-        print(f"  ⚠️ 获取 frameTree 失败: {e}")
-        return []
-
-
-def _child_frames_dump(sb):
-    """经 CDP 隔离世界读取所有非主站子帧的 URL/文本/HTML（Turnstile 帧常为 about:blank）。"""
-    out = []
-    for frame in _cdp_frames(sb):
-        furl = frame.get("url") or ""
-        if furl.startswith("https://dashboard.katabump.com"):
-            continue
-        try:
-            world = sb.execute_cdp_cmd("Page.createIsolatedWorld", {
-                "frameId": frame.get("id"),
-                "worldName": "kbTurnstileDiag",
-            })
-            res = sb.execute_cdp_cmd("Runtime.evaluate", {
-                "expression": _TS_IFRAME_DUMP_JS,
-                "contextId": world.get("executionContextId"),
-                "returnByValue": True,
-            })
-            raw = res.get("result", {}).get("value")
-            if not raw:
-                continue
-            data = json.loads(raw)
-            out.append((furl, (data.get("text") or "").strip(), data.get("html") or ""))
-        except Exception as e:
-            print(f"  ⚠️ 读取子帧失败: {e}")
-    return out
-
-
-def _has_challenge_frame(sb):
-    """Turnstile 子帧为 about:blank + closed shadow DOM，文本读不到，以子帧存在为准。"""
-    return len(_cdp_frames(sb)) > 1
-
-
-def _wait_turnstile_checkbox(sb, timeout=30):
-    """等待 Turnstile 子帧出现并留出短暂渲染时间，不能久等以免触发 CF auto_timeout。"""
-    for i in range(timeout):
-        if _eval_js(sb, _SOLVED_JS):
-            print(f"✅ Turnstile 已静默通过（{i+1}s）")
-            return True
-        if _has_challenge_frame(sb):
-            time.sleep(1.5)  # 等待复选框像素渲染完成
-            print(f"✅ 挑战子帧已出现（{i+1}s），开始点击")
-            return True
-        time.sleep(1)
-    return False
-
-
-_EVAL_JS_ERR = {}
-
-
-def _eval_js(sb, expression):
-    """优先 WebDriver execute_script，失效时回退 CDP Runtime.evaluate。"""
-    try:
-        val = sb.execute_script(expression)
-        if val is not None:
-            return val
-        err = "execute_script 返回 None"
-    except Exception as e:
-        err = str(e)
-    try:
-        res = sb.execute_cdp_cmd("Runtime.evaluate", {
-            "expression": expression,
-            "returnByValue": True,
-        })
-        if res.get("exceptionDetails"):
-            _EVAL_JS_ERR["last"] = f"{err}; CDP: {res['exceptionDetails']}"
-            return None
-        val = res.get("result", {}).get("value")
-        if not _EVAL_JS_ERR.get("warned"):
-            print(f"  ⚠️ execute_script 失效，改用 CDP Runtime.evaluate: {err}")
-            _EVAL_JS_ERR["warned"] = True
-        _EVAL_JS_ERR["last"] = err
-        return val
-    except Exception as e:
-        _EVAL_JS_ERR["last"] = f"{err}; CDP: {e}"
-        return None
-
-
-def _diag_turnstile(sb, tag=""):
-    """读取父页面状态与 challenge iframe 内的 Turnstile 错误码，输出诊断结论。"""
-    prefix = f"[{tag}] " if tag else ""
-    state = _eval_js(sb, _TS_STATE_JS) or {}
-    if "error" in state or not state:
-        print(f"  ⚠️ {prefix}JS 执行异常: {state.get('error') or _EVAL_JS_ERR.get('last')}")
-    print(
-        f"  🔎 {prefix}父页面: tokenLen={state.get('tokenLen')} "
-        f"sitekey={state.get('sitekey')} turnstile={state.get('turnstileType')} "
-        f"tz={state.get('tz')} lang={state.get('lang')}"
-    )
-    print(f"  🔎 {prefix}widget: {state.get('widgetHtml')}")
-    print(f"  🔎 {prefix}DOM iframes: {state.get('iframes')}")
-    print(f"  🔎 {prefix}CF资源加载(status=0 为跨域无 TAO 限制): {state.get('cfResources')}")
-    print(f"  🔎 {prefix}资源加载错误: {state.get('resErrors')}")
-    if any("auto_timeout" in (r.get("url") or "") for r in (state.get("cfResources") or [])):
-        print(f"  🚨 {prefix}CF 挑战交互超时（auto_timeout）：未及时点击复选框")
-
-    # 父页面 JS 跨域无法读 challenge iframe，借 CDP 隔离世界读取错误码
-    codes = set()
-    snippets = []
-    frames = _cdp_frames(sb)
-    all_frame_urls = [(f.get("id"), (f.get("url") or "")[:120]) for f in frames]
-    for furl, text, html in _child_frames_dump(sb):
-        snippets.append((furl[:100], text[:300]))
-        found = re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", text) or re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", html)
-        for code in found:
-            if code[:3] in _TS_ERROR_FAMILIES:
-                codes.add(code)
-
-    print(f"  🔎 {prefix}CDP frames: {all_frame_urls}")
-    for url, text in snippets:
-        print(f"  🔎 {prefix}子帧: {url} text={text!r}")
-    if codes:
-        for code in sorted(codes):
-            print(f"  🚨 {prefix}Turnstile 错误码: {_explain_ts_error(code)}")
-    elif _has_challenge_frame(sb):
-        print(f"  ✅ {prefix}检测到挑战子帧（复选框可能位于 closed shadow DOM，innerText 为空属正常）")
-    else:
-        print(f"  ⏳ {prefix}挑战子帧尚未出现")
-    return sorted(codes)
-
-
-#  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
-def handle_turnstile(sb) -> bool:
-    print("🔍 处理 Cloudflare Turnstile 验证...")
-    time.sleep(2)
-
-    # 检查是否已静默通过
-    if _eval_js(sb, _SOLVED_JS):
-        print("✅ 已静默通过")
-        return True
-
-    # 输出初始状态与错误码，便于定位是配置/指纹/网络哪一类失败
-    _diag_turnstile(sb, "初始")
-
-    # 保存点击前截图，便于核对复选框是否已渲染及坐标是否命中
-    try:
-        sb.save_screenshot("login_before_click.png")
+        target = sb.execute_script("window.__kbTurnstileTarget || null")
+        if target and target.get("x") and target.get("y"):
+            print(f"  🎯 Turnstile 复选框坐标: ({target['x']:.0f}, {target['y']:.0f})")
+            return float(target["x"]), float(target["y"])
     except Exception:
         pass
+    return None
 
-    # 注入 mousedown 监听，核对真实点击是否落在视口坐标 (343,507) 附近
-    _eval_js(sb, """
-    (function(){
-        if (window.__kbClickReady) return;
-        window.__kbClickReady = true;
-        window.__kbClickTrace = [];
-        document.addEventListener('mousedown', function(e){
-            window.__kbClickTrace.push({x: Math.round(e.clientX), y: Math.round(e.clientY)});
-        }, true);
-    })()
-    """)
 
-    # 不再注入 _EXPAND_JS：min-width:max-content 会把页面横向撑爆并错位 Turnstile iframe 命中区域
-    # 使用 SeleniumBase 内置 uc_gui_click_captcha（nodriver 下为 CDP 模板匹配点击）
-    for attempt in range(6):
-        if _eval_js(sb, _SOLVED_JS):
-            print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
-            return True
+def cdp_click(sb, x, y):
+    """拟人化 CDP 鼠标事件：随机轨迹、抖动与停顿。"""
+    import random
+    start_x = x + random.uniform(70, 150)
+    start_y = y + random.uniform(45, 110)
+    steps = random.randint(6, 12)
+    for i in range(1, steps + 1):
+        t = i / steps
+        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseMoved",
+            "x": start_x + (x - start_x) * t + random.uniform(-1.5, 1.5),
+            "y": start_y + (y - start_y) * t + random.uniform(-1.5, 1.5),
+        })
+        time.sleep(random.uniform(0.012, 0.035))
+    time.sleep(random.uniform(0.08, 0.22))
+    sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+        "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1,
+    })
+    time.sleep(random.uniform(0.05, 0.13))
+    sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
+        "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1,
+    })
 
-        # 子帧出现即尽快点击，避免 CF auto_timeout；仅在子帧缺失时短暂等待
-        if not _has_challenge_frame(sb):
-            print(f"  ⏳ 第 {attempt + 1} 次点击前挑战子帧缺失，短暂等待...")
-            _wait_turnstile_checkbox(sb, timeout=10)
 
-        _eval_js(sb, "window.__kbClickTrace = []")
-        print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
-        try:
-            sb.uc_gui_click_captcha()
-        except Exception as e:
-            print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
-        time.sleep(0.5)
-        trace = _eval_js(sb, "window.__kbClickTrace && window.__kbClickTrace.slice(-1)[0]")
-        print(f"  🎯 父页面 mousedown 落点: {trace}")
+def solve_turnstile(sb, max_wait=15):
+    """True=已通过, False=点击但未通过, None=无挑战。"""
+    deadline = time.time() + max_wait
+    while time.time() < deadline:
+        target = find_turnstile_target(sb)
+        if target:
+            print("  🖱️ 检测到 Turnstile，发送真实鼠标点击")
+            cdp_click(sb, *target)
+            for _ in range(14):
+                if sb.execute_script(_SOLVED_JS):
+                    print("  ✅ Turnstile 验证通过")
+                    return True
+                time.sleep(0.7)
+            return False
+        time.sleep(0.6)
+    return None
 
-        # 等待验证结果（最多 8 秒）
-        for _ in range(16):
-            time.sleep(0.5)
-            if _eval_js(sb, _SOLVED_JS):
-                print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
-                return True
 
-        _diag_turnstile(sb, f"第 {attempt + 1} 次失败")
-        print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
+def turnstile_ready(sb):
+    """没有挑战，或 cf-turnstile-response 已填充。"""
+    try:
+        return bool(sb.execute_script("""
+            (function(){
+                var el = document.querySelector('input[name="cf-turnstile-response"]');
+                return !el || !!(el.value && el.value.length > 20);
+            })()
+        """))
+    except Exception:
+        return True
 
-    print("  ❌ Turnstile 6 次均失败")
-    return False
 
 #  登录服务端反馈与账户登录
 def _login_feedback(sb):
@@ -548,11 +328,6 @@ def login(sb, email=None, password=None) -> bool:
     email = email or EMAIL
     password = password or PASSWORD
     print(f"🌐 打开登录页面: {BASE_URL}/auth/login")
-    try:
-        sb.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": _TS_TRACE_INIT_JS})
-    except Exception as e:
-        print(f"  ⚠️ 注入资源错误监听失败: {e}")
-    # reconnect_time 留足时间让 challenges.cloudflare.com 的挑战请求完成，避免 UC 重连将其打断
     sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=15)
     time.sleep(8)
 
@@ -602,30 +377,15 @@ def login(sb, email=None, password=None) -> bool:
     js_fill_input(sb, 'input[type="password"]', password)
     time.sleep(3)
 
-    # 等待 Turnstile 验证框出现（最多 10 秒）
-    print("⏳ 等待 Turnstile 验证框出现...")
-    ts_found = False
-    for i in range(10):
-        if _eval_js(sb, _EXISTS_JS):
-            ts_found = True
-            print(f"✅ 检测到 Turnstile（{i+1}s）")
+    # 登录页带 Turnstile；机房 IP 下单次点击经常不生效，最多重试 3 轮
+    for attempt in range(3):
+        result = solve_turnstile(sb, max_wait=6)
+        if result is not False and turnstile_ready(sb):
             break
-        time.sleep(1)
-
-    if ts_found:
-        # 子帧出现后需尽快点击，避免 CF 触发 auto_timeout（约 90s）
-        print("⏳ 等待 Turnstile 挑战子帧出现...")
-        if not _wait_turnstile_checkbox(sb, timeout=30):
-            print("⚠️ 30s 内挑战子帧未出现，输出资源加载诊断")
-            _diag_turnstile(sb, "挑战帧超时")
-
-        if not handle_turnstile(sb):
-            print("❌ 登录界面的 Turnstile 验证失败")
-            sb.save_screenshot("login_turnstile_fail.png")
-            return False
+        print(f"⚠️ 登录页 Turnstile 第 {attempt + 1} 轮未通过，重试", "WARN")
+        time.sleep(0.8)
     else:
-        print("ℹ️ 未检测到 Turnstile")
-        _diag_turnstile(sb, "无 widget")
+        print("⚠️ 登录页 Turnstile 仍未通过，提交可能被平台拒绝", "WARN")
 
     print("🖱️ 敲击回车提交表单...")
     sb.press_keys('input[name="password"]', '\n')
@@ -646,7 +406,6 @@ def login(sb, email=None, password=None) -> bool:
         
     print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {page_title})")
     print(f"  🔎 服务端反馈: {_login_feedback(sb) or '(无)'}")
-    _diag_turnstile(sb, "提交后")
     sb.save_screenshot("login_failed.png")
     return False
 
