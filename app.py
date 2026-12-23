@@ -273,7 +273,7 @@ def _click_turnstile(page) -> bool:
     wi = _eval(page, _WININFO_JS) or {"sx": 0, "sy": 0, "oh": 800, "ih": 720, "px": 0, "py": 0}
 
     # 首次用窗口几何估算，之后用实测落点校准的偏移
-    off_x, off_y = getattr(_click_turnstile, "_offset", None)
+    off_x, off_y = getattr(_click_turnstile, "_offset", (None, None))
     if off_x is None:
         off_x = wi["sx"]
         off_y = wi["sy"] + (wi["oh"] - wi["ih"])
