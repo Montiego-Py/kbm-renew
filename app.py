@@ -92,30 +92,6 @@ def send_tg_message(status_icon, status_text, time_left=""):
         print(f"⚠️ Telegram 通知发送异常: {e}")
 
 #  页面注入脚本
-_EXPAND_JS = """
-(function() {
-    var ts = document.querySelector('input[name="cf-turnstile-response"]');
-    if (!ts) return 'no-turnstile';
-    var el = ts;
-    for (var i = 0; i < 20; i++) {
-        el = el.parentElement;
-        if (!el) break;
-        var s = window.getComputedStyle(el);
-        if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
-            el.style.overflow = 'visible';
-        el.style.minWidth = 'max-content';
-    }
-    document.querySelectorAll('iframe').forEach(function(f){
-        if (f.src && f.src.includes('challenges.cloudflare.com')) {
-            f.style.width = '300px'; f.style.height = '65px';
-            f.style.minWidth = '300px';
-            f.style.visibility = 'visible'; f.style.opacity = '1';
-        }
-    });
-    return 'done';
-})()
-"""
-
 _EXISTS_JS = """
 (function(){
     return document.querySelector('input[name="cf-turnstile-response"]') !== null;
@@ -439,14 +415,8 @@ def handle_turnstile(sb) -> bool:
     except Exception:
         pass
 
-    # 尝试展开 Turnstile（防止被父容器 overflow:hidden 裁剪）
-    for _ in range(3):
-        try: sb.execute_script(_EXPAND_JS)
-        except Exception: pass
-        time.sleep(0.5)
-
-    # 使用 SeleniumBase 内置 uc_gui_click_captcha 处理 Turnstile
-    # 该方法自动完成：检测验证码类型 → 定位 iframe → 计算坐标 → PyAutoGUI 平滑点击
+    # 不再注入 _EXPAND_JS：min-width:max-content 会把页面横向撑爆并错位 Turnstile iframe 命中区域
+    # 使用 SeleniumBase 内置 uc_gui_click_captcha（nodriver 下为 CDP 模板匹配点击）
     for attempt in range(6):
         if _eval_js(sb, _SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
