@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import json
 import os
+import re
 import time
 import requests
 from seleniumbase import SB
@@ -125,6 +127,55 @@ _SOLVED_JS = """
 })()
 """
 
+# Turnstile 客户端错误码族（参考 Cloudflare 官方文档，300*/600* 后几位为内部用）
+_TS_ERROR_FAMILIES = {
+    "100": "初始化失败（自动化设备可能被拒）",
+    "102": "网络/挑战响应异常",
+    "103": "浏览器兼容性或扩展干扰",
+    "110": "站点配置/超时问题",
+    "120": "挑战脚本加载或 CDN 不可用",
+    "200": "widget 状态或时钟缓存问题",
+    "300": "通用挑战失败：检测到机器人行为（IP/指纹）",
+    "400": "客户端配置错误",
+    "600": "通用挑战失败：检测到机器人行为（IP/指纹）",
+}
+
+_TS_ERROR_CODES = {
+    "110420": "触发限流",
+    "110600": "挑战超时",
+    "110620": "交互超时（未及时点击）",
+    "200100": "时钟或缓存问题",
+    "200500": "挑战 iframe 加载失败",
+}
+
+_TS_STATE_JS = """
+(function(){
+    var i = document.querySelector('input[name="cf-turnstile-response"]');
+    var w = document.querySelector('.cf-turnstile');
+    var frames = [];
+    document.querySelectorAll('iframe').forEach(function(f){
+        frames.push((f.src || '').slice(0, 120));
+    });
+    return {
+        tokenLen: i && i.value ? i.value.length : 0,
+        hasInput: !!i,
+        sitekey: w ? w.getAttribute('data-sitekey') : null,
+        size: w ? w.getAttribute('data-size') : null,
+        frames: frames,
+        tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        lang: navigator.language,
+        url: location.href
+    };
+})()
+"""
+
+_TS_IFRAME_DUMP_JS = """
+JSON.stringify({
+    text: document.body ? document.body.innerText.slice(0, 2000) : '',
+    html: document.documentElement ? document.documentElement.outerHTML.slice(0, 20000) : ''
+})
+"""
+
 # ===== 自动续期相关 =====
 
 # 在模态框内查找 iframe 并展开，返回点击坐标
@@ -196,6 +247,78 @@ def js_fill_input(sb, selector: str, text: str):
     }})()
     """)
 
+def _explain_ts_error(code):
+    """把 Turnstile 客户端错误码解释成可读原因。"""
+    hint = _TS_ERROR_CODES.get(code) or _TS_ERROR_FAMILIES.get(code[:3], "未收录的错误码族")
+    return f"{code} → {hint}"
+
+
+def _diag_turnstile(sb, tag=""):
+    """读取父页面状态与 challenge iframe 内的 Turnstile 错误码，输出诊断结论。"""
+    prefix = f"[{tag}] " if tag else ""
+    try:
+        state = sb.execute_script(_TS_STATE_JS) or {}
+    except Exception as e:
+        state = {"error": str(e)}
+    print(
+        f"  🔎 {prefix}父页面: tokenLen={state.get('tokenLen')} "
+        f"sitekey={state.get('sitekey')} tz={state.get('tz')} lang={state.get('lang')} "
+        f"frames={state.get('frames')}"
+    )
+
+    # 父页面 JS 跨域无法读 challenge iframe，借 CDP 隔离世界读取错误码
+    codes = set()
+    snippets = []
+    try:
+        tree = sb.execute_cdp_cmd("Page.getFrameTree", {})
+        frames = []
+
+        def _walk(node):
+            f = node.get("frame") or {}
+            frames.append(f)
+            for child in node.get("childFrames") or []:
+                _walk(child)
+
+        _walk(tree.get("frameTree", {}))
+        for frame in frames:
+            if "challenges.cloudflare.com" not in (frame.get("url") or ""):
+                continue
+            try:
+                world = sb.execute_cdp_cmd("Page.createIsolatedWorld", {
+                    "frameId": frame.get("id"),
+                    "worldName": "kbTurnstileDiag",
+                })
+                res = sb.execute_cdp_cmd("Runtime.evaluate", {
+                    "expression": _TS_IFRAME_DUMP_JS,
+                    "contextId": world.get("executionContextId"),
+                    "returnByValue": True,
+                })
+                raw = res.get("result", {}).get("value")
+                if not raw:
+                    continue
+                data = json.loads(raw)
+                text = (data.get("text") or "").strip()
+                html = data.get("html") or ""
+                snippets.append((frame.get("url", "")[:100], text[:300]))
+                found = re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", text) or re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", html)
+                for code in found:
+                    if code[:3] in _TS_ERROR_FAMILIES:
+                        codes.add(code)
+            except Exception as e:
+                print(f"  ⚠️ {prefix}读取 challenge iframe 失败: {e}")
+    except Exception as e:
+        print(f"  ⚠️ {prefix}获取 frameTree 失败: {e}")
+
+    for url, text in snippets:
+        print(f"  🔎 {prefix}iframe: {url} text={text!r}")
+    if codes:
+        for code in sorted(codes):
+            print(f"  🚨 {prefix}Turnstile 错误码: {_explain_ts_error(code)}")
+    else:
+        print(f"  ℹ️ {prefix}未捕获到 Turnstile 错误码（点击未生效或页面已跳转）")
+    return sorted(codes)
+
+
 #  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
@@ -205,6 +328,9 @@ def handle_turnstile(sb) -> bool:
     if sb.execute_script(_SOLVED_JS):
         print("✅ 已静默通过")
         return True
+
+    # 输出初始状态与错误码，便于定位是配置/指纹/网络哪一类失败
+    _diag_turnstile(sb, "初始")
 
     # 尝试展开 Turnstile（防止被父容器 overflow:hidden 裁剪）
     for _ in range(3):
@@ -232,12 +358,30 @@ def handle_turnstile(sb) -> bool:
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
 
+        _diag_turnstile(sb, f"第 {attempt + 1} 次失败")
         print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
 
     print("  ❌ Turnstile 6 次均失败")
     return False
 
-#  账户登录
+#  登录服务端反馈与账户登录
+def _login_feedback(sb):
+    """读取提交后的服务端提示，区分 token 被拒与账号密码错误。"""
+    try:
+        texts = [(a.text or "").strip() for a in sb.find_elements("div.alert")]
+        texts = [t for t in texts if t]
+        if texts:
+            return " | ".join(texts)[:400]
+    except Exception:
+        pass
+    try:
+        return (sb.execute_script(
+            "return (document.body && document.body.innerText || '').slice(0, 400)"
+        ) or "").strip()
+    except Exception:
+        return ""
+
+
 def login(sb, email=None, password=None) -> bool:
     email = email or EMAIL
     password = password or PASSWORD
@@ -327,6 +471,8 @@ def login(sb, email=None, password=None) -> bool:
         return True
         
     print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {page_title})")
+    print(f"  🔎 服务端反馈: {_login_feedback(sb) or '(无)'}")
+    _diag_turnstile(sb, "提交后")
     sb.save_screenshot("login_failed.png")
     return False
 
