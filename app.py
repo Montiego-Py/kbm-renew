@@ -300,9 +300,54 @@ def _cdp_frames(sb):
         return []
 
 
+def _child_frames_dump(sb):
+    """经 CDP 隔离世界读取所有非主站子帧的 URL/文本/HTML（Turnstile 帧常为 about:blank）。"""
+    out = []
+    for frame in _cdp_frames(sb):
+        furl = frame.get("url") or ""
+        if furl.startswith("https://dashboard.katabump.com"):
+            continue
+        try:
+            world = sb.execute_cdp_cmd("Page.createIsolatedWorld", {
+                "frameId": frame.get("id"),
+                "worldName": "kbTurnstileDiag",
+            })
+            res = sb.execute_cdp_cmd("Runtime.evaluate", {
+                "expression": _TS_IFRAME_DUMP_JS,
+                "contextId": world.get("executionContextId"),
+                "returnByValue": True,
+            })
+            raw = res.get("result", {}).get("value")
+            if not raw:
+                continue
+            data = json.loads(raw)
+            out.append((furl, (data.get("text") or "").strip(), data.get("html") or ""))
+        except Exception as e:
+            print(f"  ⚠️ 读取子帧失败: {e}")
+    return out
+
+
 def _has_challenge_frame(sb):
-    """检查 CDP 帧树中是否存在 Cloudflare 挑战帧。"""
-    return any("challenges.cloudflare.com" in (f.get("url") or "") for f in _cdp_frames(sb))
+    """已出现挑战帧（URL 含 CF 域，或 about:blank 帧内已渲染验证内容）。"""
+    if any("challenges.cloudflare.com" in (f.get("url") or "") for f in _cdp_frames(sb)):
+        return True
+    for _, text, html in _child_frames_dump(sb):
+        if "verify" in text.lower() or "challenge" in text.lower() or re.search(r"\b(?:3|6)\d{5}\b", text + html):
+            return True
+    return False
+
+
+def _wait_turnstile_checkbox(sb, timeout=90):
+    """等待 Turnstile 复选框渲染完成（慢代理下可能超过 30 秒）。"""
+    for i in range(timeout):
+        if _eval_js(sb, _SOLVED_JS):
+            print(f"✅ Turnstile 已静默通过（{i+1}s）")
+            return True
+        if _has_challenge_frame(sb):
+            print(f"✅ 挑战帧/复选框已渲染（{i+1}s）")
+            return True
+        time.sleep(1)
+    return False
 
 
 _EVAL_JS_ERR = {}
@@ -357,33 +402,12 @@ def _diag_turnstile(sb, tag=""):
     snippets = []
     frames = _cdp_frames(sb)
     all_frame_urls = [(f.get("id"), (f.get("url") or "")[:120]) for f in frames]
-    for frame in frames:
-        furl = frame.get("url") or ""
-        if furl.startswith("https://dashboard.katabump.com"):
-            continue
-        try:
-            world = sb.execute_cdp_cmd("Page.createIsolatedWorld", {
-                "frameId": frame.get("id"),
-                "worldName": "kbTurnstileDiag",
-            })
-            res = sb.execute_cdp_cmd("Runtime.evaluate", {
-                "expression": _TS_IFRAME_DUMP_JS,
-                "contextId": world.get("executionContextId"),
-                "returnByValue": True,
-            })
-            raw = res.get("result", {}).get("value")
-            if not raw:
-                continue
-            data = json.loads(raw)
-            text = (data.get("text") or "").strip()
-            html = data.get("html") or ""
-            snippets.append((furl[:100], text[:300]))
-            found = re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", text) or re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", html)
-            for code in found:
-                if code[:3] in _TS_ERROR_FAMILIES:
-                    codes.add(code)
-        except Exception as e:
-            print(f"  ⚠️ {prefix}读取子帧失败: {e}")
+    for furl, text, html in _child_frames_dump(sb):
+        snippets.append((furl[:100], text[:300]))
+        found = re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", text) or re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", html)
+        for code in found:
+            if code[:3] in _TS_ERROR_FAMILIES:
+                codes.add(code)
 
     print(f"  🔎 {prefix}CDP frames: {all_frame_urls}")
     for url, text in snippets:
@@ -391,10 +415,10 @@ def _diag_turnstile(sb, tag=""):
     if codes:
         for code in sorted(codes):
             print(f"  🚨 {prefix}Turnstile 错误码: {_explain_ts_error(code)}")
-    elif not any("challenges.cloudflare.com" in u for _, u in all_frame_urls):
-        print(f"  🚨 {prefix}未加载 challenges.cloudflare.com 挑战帧（挑战请求失败/UC 重连中断/CF 静默拒绝）")
+    elif any("verify" in t.lower() for _, t in snippets):
+        print(f"  ✅ {prefix}检测到 Turnstile 复选框已渲染，可点击")
     else:
-        print(f"  ℹ️ {prefix}未捕获到 Turnstile 错误码（点击未生效或页面已跳转）")
+        print(f"  ⏳ {prefix}挑战帧尚未渲染完成（亲子帧 about:blank 为空或仍在加载）")
     return sorted(codes)
 
 
@@ -423,6 +447,10 @@ def handle_turnstile(sb) -> bool:
         if _eval_js(sb, _SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
+
+        # 每次点击前确认复选框已渲染，避免对着空白 about:blank 盲点
+        if not _wait_turnstile_checkbox(sb, timeout=15):
+            print(f"  ⏳ 第 {attempt + 1} 次点击前复选框仍未渲染，继续等待...")
 
         print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
         try:
@@ -530,15 +558,10 @@ def login(sb, email=None, password=None) -> bool:
         time.sleep(1)
 
     if ts_found:
-        # 挑战 iframe 可能晚于隐藏 input 就绪，给足 30 秒加载时间
-        print("⏳ 等待 Turnstile 挑战帧加载...")
-        for i in range(30):
-            if _has_challenge_frame(sb) or _eval_js(sb, _SOLVED_JS):
-                print(f"✅ 挑战帧已就绪（{i+1}s）")
-                break
-            time.sleep(1)
-        else:
-            print("⚠️ 30s 内挑战帧未加载，先输出资源加载诊断")
+        # 慢代理下 Turnstile 复选框可能晚于隐藏 input 几十秒才渲染，给足 90 秒
+        print("⏳ 等待 Turnstile 复选框渲染...")
+        if not _wait_turnstile_checkbox(sb, timeout=90):
+            print("⚠️ 90s 内复选框未渲染，输出资源加载诊断")
             _diag_turnstile(sb, "挑战帧超时")
 
         if not handle_turnstile(sb):

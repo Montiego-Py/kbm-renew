@@ -26,9 +26,9 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
         if [ "$BROWSER_ENGINE" = "nodriver" ]; then
-          pip install nodriver opencv-python-headless requests
+          pip install "requests[socks]" nodriver opencv-python-headless
         else
-          pip install seleniumbase requests
+          pip install "requests[socks]" seleniumbase
           seleniumbase install chromedriver
         fi
 
