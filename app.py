@@ -245,18 +245,64 @@ def _solved(page):
 
 def _activate_chrome_window():
     """Xvfb 下激活 Chrome 窗口，确保 xdotool 点击落在浏览器上。"""
-    for cls in ["chrome", "chromium", "Google-chrome"]:
+    for cls in ["chrome", "chromium", "google-chrome", "Chromium", "Chrome", "Google-chrome"]:
         try:
             r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
                                capture_output=True, text=True, timeout=3)
             wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
             if wids:
-                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]],
+                subprocess.run(["xdotool", "windowactivate", wids[0]],
                                timeout=3, stderr=subprocess.DEVNULL)
                 time.sleep(0.2)
                 return
         except Exception:
             pass
+
+
+def _calibrate_offset(page):
+    """点一次父页面已知元素（Email 输入框），用实际落点反推 viewport->screen 精确偏移。"""
+    el = _eval(page, """
+    (function(){
+        var e = document.querySelector('input[type="email"]');
+        if (!e) return null;
+        var r = e.getBoundingClientRect();
+        return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+    })()
+    """)
+    if not el:
+        print("  ⚠️ 基准校准: 未找到 input[type=email]")
+        return None
+
+    wi = _eval(page, _WININFO_JS) or {"sx": 0, "sy": 0, "oh": 800, "ih": 720}
+    off_x, off_y = wi["sx"], wi["sy"] + (wi["oh"] - wi["ih"])
+    sx, sy = int(el["x"] + off_x), int(el["y"] + off_y)
+    _eval(page, _TRACE_CLEAR_JS)
+    _activate_chrome_window()
+    try:
+        subprocess.run(["xdotool", "mousemove", str(sx), str(sy)],
+                       timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"],
+                       timeout=2, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        print(f"  ⚠️ 基准点击异常: {e}")
+        return None
+
+    trace = None
+    for _ in range(6):
+        time.sleep(0.15)
+        trace = _eval(page, _TRACE_READ_JS)
+        if trace:
+            break
+    if not trace:
+        print(f"  ⚠️ 基准点击未触发父页面 mousedown（screen={sx},{sy}）"
+              "：窗口激活或坐标换算有问题")
+        return None
+
+    real_x, real_y = sx - trace["x"], sy - trace["y"]
+    print(f"  🔧 基准校准: 目标视口({el['x']:.0f},{el['y']:.0f}) "
+          f"实际落点{trace} -> offset=({real_x:.0f},{real_y:.0f})")
+    return (real_x, real_y)
 
 
 def _click_turnstile(page) -> bool:
@@ -273,8 +319,10 @@ def _click_turnstile(page) -> bool:
     wi = _eval(page, _WININFO_JS) or {"sx": 0, "sy": 0, "oh": 800, "ih": 720, "px": 0, "py": 0}
 
     # 首次用窗口几何估算，之后用实测落点校准的偏移
-    off_x, off_y = getattr(_click_turnstile, "_offset", (None, None))
-    if off_x is None:
+    off = getattr(_click_turnstile, "_offset", None)
+    if off:
+        off_x, off_y = off
+    else:
         off_x = wi["sx"]
         off_y = wi["sy"] + (wi["oh"] - wi["ih"])
     sx, sy = int(vx + off_x), int(vy + off_y)
@@ -337,6 +385,10 @@ def handle_turnstile(page) -> bool:
 
     print(f"  🔎 诊断: tokenLen={_token_len(page)} widget={_eval(page, _TS_RECT_JS)} "
           f"win={_eval(page, _WININFO_JS)}")
+
+    # 用父页面已知元素做基准点击，反推精确偏移后再点复选框
+    _click_turnstile._offset = _calibrate_offset(page)
+
 
     # 过盾有随机性，最多点 10 次，每次点击后轮询 token
     for attempt in range(10):
