@@ -170,12 +170,9 @@ _TS_RECT_JS = """
 
 # ===== Playwright 通用工具 =====
 
-# 抹掉常见自动化指纹，贴近内置浏览器真实 Chrome 环境
+# 仅隐藏 webdriver 标志；粗糙伪造 plugins/languages 反而易被 CF 识别为 bot
 _STEALTH_JS = """
 Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
-window.chrome = window.chrome || { runtime: {} };
 """
 
 # 视口坐标 -> 屏幕坐标换算所需的窗口几何
