@@ -239,21 +239,41 @@ class NodriverSession:
             "pointerType": "mouse",
         })
 
+    def _locate_checkbox(self):
+        """经 CDP 截图 + 深色主题模板匹配定位复选框中心（不受 closed shadow DOM 影响）。"""
+        import base64
+        import cv2
+        import numpy as np
+
+        tpl_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cf_template_dark.png")
+        tpl = cv2.imread(tpl_path)
+        res = self.execute_cdp_cmd("Page.captureScreenshot", {"format": "png"})
+        raw = base64.b64decode(res["data"])
+        img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+        if img is None or tpl is None:
+            return None
+        match = cv2.matchTemplate(
+            cv2.cvtColor(img, cv2.COLOR_BGR2GRAY),
+            cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY),
+            cv2.TM_CCOEFF_NORMED,
+        )
+        _, score, _, (x, y) = cv2.minMaxLoc(match)
+        if score < 0.6:
+            return None
+        return x + tpl.shape[1] // 2, y + tpl.shape[0] // 2, score
+
     def uc_gui_click_captcha(self):
-        """按 widget 容器坐标点击 Turnstile 复选框，默认模板仅适配浅色主题故不优先用 verify_cf。"""
-        rect = self.execute_script("""
-        (function(){
-            var w = document.querySelector('.cf-turnstile');
-            if (!w) return null;
-            var r = w.getBoundingClientRect();
-            return {x: r.x, y: r.y, w: r.width, h: r.height};
-        })()
-        """)
-        if not rect or not rect.get("w") or not rect.get("h"):
+        """模板匹配定位复选框后发 CDP 真实鼠标事件，兼容深色主题与 closed shadow DOM。"""
+        loc = self._locate_checkbox()
+        if loc:
+            x, y, score = loc
+            print(f"      🎯 模板匹配复选框 ({x}, {y}) score={score:.2f}")
+            self._click_viewport(x, y)
+            return True
+        print("      ⚠️ 深色模板未匹配到复选框，回退 nodriver verify_cf")
+        try:
+            self._call(self._tab.verify_cf())
+            return True
+        except Exception as e:
+            print(f"      ⚠️ verify_cf 异常: {e}")
             return False
-        # 复选框位于 flexible 容器左侧约 (+24, 中心高)，与深色/浅色主题无关
-        x = rect["x"] + 24
-        y = rect["y"] + rect["h"] * 0.5
-        print(f"      🖱️  CDP 点击复选框 ({x:.0f}, {y:.0f}) widget={rect['w']:.0f}x{rect['h']:.0f}")
-        self._click_viewport(x, y)
-        return True
