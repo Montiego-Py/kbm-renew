@@ -169,6 +169,15 @@ _TS_RECT_JS = """
 
 # ===== Playwright 通用工具 =====
 
+# 抹掉常见自动化指纹，贴近内置浏览器真实 Chrome 环境
+_STEALTH_JS = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
+window.chrome = window.chrome || { runtime: {} };
+"""
+
+
 def _find(page, selector, timeout=8000):
     """按选择器等待并返回第一个元素（locator）。"""
     loc = page.locator(selector).first
@@ -567,12 +576,19 @@ def main():
 
     print(f"📋 共 {len(accounts)} 个账号待续期")
     headless = os.environ.get("HEADLESS", "false").lower() == "true"
+    # 优先用系统 Google Chrome（指纹比 Playwright 打包 Chromium 干净），失败则回退
+    launch_kwargs = {
+        "headless": headless,
+        "proxy": proxy_cfg,
+        "args": ["--disable-blink-features=AutomationControlled"],
+    }
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            headless=headless,
-            proxy=proxy_cfg,
-            args=["--disable-blink-features=AutomationControlled"],
-        )
+        try:
+            browser = pw.chromium.launch(channel="chrome", **launch_kwargs)
+            print("🌐 使用系统 Google Chrome")
+        except Exception:
+            browser = pw.chromium.launch(**launch_kwargs)
+            print("🌐 回退到 Playwright Chromium")
         try:
             for idx, acct in enumerate(accounts, 1):
                 global CURRENT_EMAIL
@@ -582,9 +598,7 @@ def main():
                 print("=" * 30)
 
                 ctx = browser.new_context(viewport={"width": 1280, "height": 720})
-                ctx.add_init_script(
-                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-                )
+                ctx.add_init_script(_STEALTH_JS)
                 try:
                     page = ctx.new_page()
                     try:
