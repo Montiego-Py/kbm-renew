@@ -208,23 +208,36 @@ class NodriverSession:
                 })
 
     def _click_viewport(self, x, y):
-        """CDP 真实鼠标事件（trusted），带平滑移动轨迹。"""
+        """CDP 真实鼠标事件（trusted），带平滑移动轨迹与按压时长。"""
         x0, y0 = x - 40, y - 30
         for i in range(5):
             self.execute_cdp_cmd("Input.dispatchMouseEvent", {
                 "type": "mouseMoved",
                 "x": x0 + (x - x0) * i / 4,
                 "y": y0 + (y - y0) * i / 4,
+                "buttons": 0,
+                "pointerType": "mouse",
             })
             time.sleep(0.04)
-        for typ in ("mousePressed", "mouseReleased"):
-            self.execute_cdp_cmd("Input.dispatchMouseEvent", {
-                "type": typ,
-                "x": x,
-                "y": y,
-                "button": "left",
-                "clickCount": 1,
-            })
+        self.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mousePressed",
+            "x": x,
+            "y": y,
+            "button": "left",
+            "buttons": 1,
+            "clickCount": 1,
+            "pointerType": "mouse",
+        })
+        time.sleep(0.08)
+        self.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseReleased",
+            "x": x,
+            "y": y,
+            "button": "left",
+            "buttons": 0,
+            "clickCount": 1,
+            "pointerType": "mouse",
+        })
 
     def uc_gui_click_captcha(self):
         """按 widget 容器坐标点击 Turnstile 复选框，默认模板仅适配浅色主题故不优先用 verify_cf。"""

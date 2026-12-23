@@ -433,6 +433,12 @@ def handle_turnstile(sb) -> bool:
     # 输出初始状态与错误码，便于定位是配置/指纹/网络哪一类失败
     _diag_turnstile(sb, "初始")
 
+    # 保存点击前截图，便于核对复选框是否已渲染及坐标是否命中
+    try:
+        sb.save_screenshot("login_before_click.png")
+    except Exception:
+        pass
+
     # 尝试展开 Turnstile（防止被父容器 overflow:hidden 裁剪）
     for _ in range(3):
         try: sb.execute_script(_EXPAND_JS)

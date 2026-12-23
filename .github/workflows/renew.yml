@@ -74,6 +74,7 @@ jobs:
         name: katabump-login-screenshots
         path: |
           login_turnstile_fail.png
+          login_before_click.png
           login_failed.png
           login_load_fail.png
         if-no-files-found: ignore
