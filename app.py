@@ -3,6 +3,7 @@
 
 import os
 import time
+import subprocess
 import requests
 from urllib.parse import urlparse
 from playwright.sync_api import sync_playwright
@@ -177,6 +178,32 @@ Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
 window.chrome = window.chrome || { runtime: {} };
 """
 
+# 视口坐标 -> 屏幕坐标换算所需的窗口几何
+_WININFO_JS = """
+(function(){
+    return {
+        sx: window.screenX || 0,
+        sy: window.screenY || 0,
+        oh: window.outerHeight,
+        ih: window.innerHeight,
+        px: window.pageXOffset || 0,
+        py: window.pageYOffset || 0,
+    };
+})()
+"""
+
+# 记录真实点击落点，用于闭环校准屏幕坐标换算
+_TRACE_INIT_JS = """
+(function(){
+    window.__clickTrace = [];
+    document.addEventListener('mousedown', function(e){
+        window.__clickTrace.push({x: Math.round(e.clientX), y: Math.round(e.clientY)});
+    }, true);
+})()
+"""
+_TRACE_CLEAR_JS = "window.__clickTrace = []"
+_TRACE_READ_JS = "window.__clickTrace && window.__clickTrace.slice(-1)[0]"
+
 
 def _find(page, selector, timeout=8000):
     """按选择器等待并返回第一个元素（locator）。"""
@@ -216,23 +243,74 @@ def _solved(page):
     return bool(_eval(page, _SOLVED_JS, False))
 
 
+def _activate_chrome_window():
+    """Xvfb 下激活 Chrome 窗口，确保 xdotool 点击落在浏览器上。"""
+    for cls in ["chrome", "chromium", "Google-chrome"]:
+        try:
+            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
+                               capture_output=True, text=True, timeout=3)
+            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+            if wids:
+                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]],
+                               timeout=3, stderr=subprocess.DEVNULL)
+                time.sleep(0.2)
+                return
+        except Exception:
+            pass
+
+
 def _click_turnstile(page) -> bool:
-    """用视口坐标点击 Turnstile 复选框（内置浏览器实测 widget 左上角 +25,+35 可过盾）。
-    Playwright 的 page.mouse.click 与内置浏览器 cua.click 同一机制，直接传视口坐标，
-    不会像 SeleniumBase UC 模式那样断连，可反复点击。"""
+    """用 xdotool 发 OS 级真实鼠标输入点击 Turnstile 复选框，复刻内置浏览器
+    CUA 点击的输入层级（绕开 CDP 输入事件）。坐标由视口坐标换算为屏幕坐标，
+    并通过 mousedown 落点追踪闭环校准。"""
     rect = _eval(page, _TS_RECT_JS)
     if not rect or not rect.get("w"):
         print("  ⚠️ 未定位到 .cf-turnstile widget")
         return False
+
+    # 内置浏览器实测：widget 左上角偏移 (+25,+35) 可命中复选框
     vx, vy = rect["x"] + 25, rect["y"] + 35
-    print(f"  🖱️ 视口坐标点击 ({vx:.0f},{vy:.0f}) "
-          f"widget=({rect['x']:.0f},{rect['y']:.0f}) {rect['w']:.0f}x{rect['h']:.0f}")
+    wi = _eval(page, _WININFO_JS) or {"sx": 0, "sy": 0, "oh": 800, "ih": 720, "px": 0, "py": 0}
+
+    # 首次用窗口几何估算，之后用实测落点校准的偏移
+    off_x, off_y = getattr(_click_turnstile, "_offset", None)
+    if off_x is None:
+        off_x = wi["sx"]
+        off_y = wi["sy"] + (wi["oh"] - wi["ih"])
+    sx, sy = int(vx + off_x), int(vy + off_y)
+    print(f"  🖱️ xdotool 点击 screen=({sx},{sy}) viewport=({vx:.0f},{vy:.0f}) "
+          f"offset=({off_x:.0f},{off_y:.0f}) widget={rect['w']:.0f}x{rect['h']:.0f}")
+
+    _eval(page, _TRACE_CLEAR_JS)
+    _activate_chrome_window()
     try:
-        page.mouse.click(vx, vy)
-        return True
+        # 不用 --sync：鼠标已在目标点时 Xvfb 不产生 motion 事件，--sync 会挂死超时
+        subprocess.run(["xdotool", "mousemove", str(sx), str(sy)],
+                       timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"],
+                       timeout=2, stderr=subprocess.DEVNULL)
     except Exception as e:
-        print(f"  ⚠️ 点击异常: {e}")
+        print(f"  ⚠️ xdotool 点击异常: {e}")
         return False
+
+    # 读取实际落点并校准偏移，供下次点击使用
+    trace = None
+    for _ in range(5):
+        time.sleep(0.15)
+        trace = _eval(page, _TRACE_READ_JS)
+        if trace:
+            break
+    if trace:
+        new_x, new_y = sx - trace["x"], sy - trace["y"]
+        if (round(new_x), round(new_y)) != (round(off_x), round(off_y)):
+            _click_turnstile._offset = (new_x, new_y)
+            print(f"  🔧 校准偏移 -> ({new_x:.0f},{new_y:.0f}) 实际落点={trace}")
+        else:
+            print(f"  🎯 落点校准一致: {trace}")
+    else:
+        print("  🎯 父页面无落点记录（点击落在跨域 iframe 内属正常）")
+    return True
 
 
 def handle_turnstile(page) -> bool:
@@ -251,7 +329,14 @@ def handle_turnstile(page) -> bool:
             pass
         time.sleep(0.5)
 
-    print(f"  🔎 诊断: tokenLen={_token_len(page)} widget={_eval(page, _TS_RECT_JS)}")
+    # 注入点击落点监听，用于闭环校准 xdotool 屏幕坐标换算
+    try:
+        page.evaluate(_TRACE_INIT_JS)
+    except Exception:
+        pass
+
+    print(f"  🔎 诊断: tokenLen={_token_len(page)} widget={_eval(page, _TS_RECT_JS)} "
+          f"win={_eval(page, _WININFO_JS)}")
 
     # 过盾有随机性，最多点 10 次，每次点击后轮询 token
     for attempt in range(10):

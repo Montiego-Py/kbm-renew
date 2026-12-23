@@ -22,7 +22,7 @@ jobs:
     - name: 🛠️ 安装系统依赖和python依赖
       run: |
         sudo apt-get update
-        sudo apt-get install -y xvfb fonts-noto-cjk
+        sudo apt-get install -y xvfb xdotool fonts-noto-cjk
         pip install playwright requests
         playwright install chromium
         playwright install-deps chromium
