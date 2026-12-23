@@ -263,16 +263,16 @@ class NodriverSession:
         return x + tpl.shape[1] // 2, y + tpl.shape[0] // 2, score
 
     def _find_chrome_window(self):
-        """按 Chrome PID 精确定位 X11 窗口，避免 WM_CLASS 名称差异。"""
+        """按 Chrome PID 找窗口并取面积最大的主窗口，返回 (wid, abs_x, abs_y, w, h)。"""
         import subprocess
+        candidates = []
         try:
             if self._proc and self._proc.pid:
                 out = subprocess.check_output(
                     ["xdotool", "search", "--onlyvisible", "--pid", str(self._proc.pid)],
                     text=True, timeout=3,
                 ).strip().splitlines()
-                if out:
-                    return out[-1]
+                candidates.extend(out)
         except Exception:
             pass
         for args in (["--class", "chrome"], ["--class", "Google-chrome"],
@@ -282,27 +282,44 @@ class NodriverSession:
                     ["xdotool", "search", "--onlyvisible"] + args,
                     text=True, timeout=3,
                 ).strip().splitlines()
-                if out:
-                    return out[0]
+                candidates.extend(out)
             except Exception:
                 pass
-        return None
+
+        best = None
+        best_area = 0
+        for wid in dict.fromkeys(candidates):
+            try:
+                info = subprocess.check_output(["xwininfo", "-id", wid], text=True, timeout=3)
+                vals = {}
+                for line in info.splitlines():
+                    if "Absolute upper-left X:" in line:
+                        vals["X"] = int(line.split(":", 1)[1])
+                    elif "Absolute upper-left Y:" in line:
+                        vals["Y"] = int(line.split(":", 1)[1])
+                    elif "Width:" in line:
+                        vals["W"] = int(line.split(":", 1)[1])
+                    elif "Height:" in line:
+                        vals["H"] = int(line.split(":", 1)[1])
+                if not all(k in vals for k in ("X", "Y", "W", "H")):
+                    continue
+                area = vals["W"] * vals["H"]
+                if area > best_area:
+                    best_area = area
+                    best = (wid, vals["X"], vals["Y"], vals["W"], vals["H"])
+            except Exception:
+                pass
+        return best
 
     def _click_x11(self, x, y):
-        """Xvfb 下用 xdotool 真实点击，坐标由 xwininfo 客户区原点换算。"""
+        """Xvfb 下用 xdotool 真实点击，坐标由主窗口客户区原点换算。"""
         import subprocess
         try:
-            wid = self._find_chrome_window()
-            if not wid:
-                raise RuntimeError("未找到 Chrome X11 窗口")
-            info = subprocess.check_output(["xwininfo", "-id", wid], text=True, timeout=3)
-            vals = {}
-            for line in info.splitlines():
-                if "Absolute upper-left X:" in line:
-                    vals["X"] = int(line.split(":", 1)[1])
-                if "Absolute upper-left Y:" in line:
-                    vals["Y"] = int(line.split(":", 1)[1])
-            sx, sy = vals["X"] + int(x), vals["Y"] + int(y)
+            win = self._find_chrome_window()
+            if not win:
+                raise RuntimeError("未找到 Chrome X11 主窗口")
+            wid, ox, oy, ww, wh = win
+            sx, sy = ox + int(x), oy + int(y)
             subprocess.run(["xdotool", "windowactivate", "--sync", wid],
                            timeout=3, stderr=subprocess.DEVNULL)
             x0, y0 = sx - 40, sy - 30
@@ -313,11 +330,11 @@ class NodriverSession:
                     timeout=3, stderr=subprocess.DEVNULL,
                 )
                 time.sleep(0.04)
-            subprocess.run(["xdotool", "mousemove", "--sync", str(sx), str(sy)],
+            subprocess.run(["xdotool", "mousemove", str(sx), str(sy)],
                            timeout=3, stderr=subprocess.DEVNULL)
             time.sleep(0.1)
             subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
-            print(f"      🖱️  X11 真实点击 ({sx}, {sy}) 客户区原点=({vals['X']},{vals['Y']})")
+            print(f"      🖱️  X11 真实点击 ({sx}, {sy}) 主窗口={ww}x{wh} 原点=({ox},{oy})")
             return True
         except Exception as e:
             print(f"      ⚠️ X11 点击失败: {e}")
