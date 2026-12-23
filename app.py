@@ -303,13 +303,43 @@ def _has_challenge_frame(sb):
     return any("challenges.cloudflare.com" in (f.get("url") or "") for f in _cdp_frames(sb))
 
 
+_EVAL_JS_ERR = {}
+
+
+def _eval_js(sb, expression):
+    """优先 WebDriver execute_script，失效时回退 CDP Runtime.evaluate。"""
+    try:
+        val = sb.execute_script(expression)
+        if val is not None:
+            return val
+        err = "execute_script 返回 None"
+    except Exception as e:
+        err = str(e)
+    try:
+        res = sb.execute_cdp_cmd("Runtime.evaluate", {
+            "expression": expression,
+            "returnByValue": True,
+        })
+        if res.get("exceptionDetails"):
+            _EVAL_JS_ERR["last"] = f"{err}; CDP: {res['exceptionDetails']}"
+            return None
+        val = res.get("result", {}).get("value")
+        if not _EVAL_JS_ERR.get("warned"):
+            print(f"  ⚠️ execute_script 失效，改用 CDP Runtime.evaluate: {err}")
+            _EVAL_JS_ERR["warned"] = True
+        _EVAL_JS_ERR["last"] = err
+        return val
+    except Exception as e:
+        _EVAL_JS_ERR["last"] = f"{err}; CDP: {e}"
+        return None
+
+
 def _diag_turnstile(sb, tag=""):
     """读取父页面状态与 challenge iframe 内的 Turnstile 错误码，输出诊断结论。"""
     prefix = f"[{tag}] " if tag else ""
-    try:
-        state = sb.execute_script(_TS_STATE_JS) or {}
-    except Exception as e:
-        state = {"error": str(e)}
+    state = _eval_js(sb, _TS_STATE_JS) or {}
+    if "error" in state or not state:
+        print(f"  ⚠️ {prefix}JS 执行异常: {state.get('error') or _EVAL_JS_ERR.get('last')}")
     print(
         f"  🔎 {prefix}父页面: tokenLen={state.get('tokenLen')} "
         f"sitekey={state.get('sitekey')} turnstile={state.get('turnstileType')} "
@@ -372,7 +402,7 @@ def handle_turnstile(sb) -> bool:
     time.sleep(2)
 
     # 检查是否已静默通过
-    if sb.execute_script(_SOLVED_JS):
+    if _eval_js(sb, _SOLVED_JS):
         print("✅ 已静默通过")
         return True
 
@@ -388,7 +418,7 @@ def handle_turnstile(sb) -> bool:
     # 使用 SeleniumBase 内置 uc_gui_click_captcha 处理 Turnstile
     # 该方法自动完成：检测验证码类型 → 定位 iframe → 计算坐标 → PyAutoGUI 平滑点击
     for attempt in range(6):
-        if sb.execute_script(_SOLVED_JS):
+        if _eval_js(sb, _SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
@@ -401,7 +431,7 @@ def handle_turnstile(sb) -> bool:
         # 等待验证结果（最多 8 秒）
         for _ in range(16):
             time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
+            if _eval_js(sb, _SOLVED_JS):
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
 
@@ -491,7 +521,7 @@ def login(sb, email=None, password=None) -> bool:
     print("⏳ 等待 Turnstile 验证框出现...")
     ts_found = False
     for i in range(10):
-        if sb.execute_script(_EXISTS_JS):
+        if _eval_js(sb, _EXISTS_JS):
             ts_found = True
             print(f"✅ 检测到 Turnstile（{i+1}s）")
             break
@@ -501,7 +531,7 @@ def login(sb, email=None, password=None) -> bool:
         # 挑战 iframe 可能晚于隐藏 input 就绪，给足 30 秒加载时间
         print("⏳ 等待 Turnstile 挑战帧加载...")
         for i in range(30):
-            if _has_challenge_frame(sb) or sb.execute_script(_SOLVED_JS):
+            if _has_challenge_frame(sb) or _eval_js(sb, _SOLVED_JS):
                 print(f"✅ 挑战帧已就绪（{i+1}s）")
                 break
             time.sleep(1)
