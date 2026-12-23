@@ -109,6 +109,12 @@ class NodriverSession:
             "--disable-session-crashed-bubble",
             "--password-store=basic",
             "--disable-infobars",
+            "--disable-setuid-sandbox",
+            "--disable-gpu",
+            "--window-size=1440,900",
+            "--window-position=0,0",
+            "--disable-blink-features=AutomationControlled",
+            "--lang=en-US",
         ]
         if self._proxy:
             cmd.append(f"--proxy-server={self._proxy}")
@@ -208,35 +214,28 @@ class NodriverSession:
                 })
 
     def _click_viewport(self, x, y):
-        """CDP 真实鼠标事件（trusted），带平滑移动轨迹与按压时长。"""
-        x0, y0 = x - 40, y - 30
-        for i in range(5):
+        """拟人化 CDP 鼠标事件：随机轨迹、抖动与停顿（配合 screenX/Y hook 规避合成点击检测）。"""
+        import random
+        start_x = x + random.uniform(70, 150)
+        start_y = y + random.uniform(45, 110)
+        steps = random.randint(6, 12)
+        for i in range(1, steps + 1):
+            t = i / steps
             self.execute_cdp_cmd("Input.dispatchMouseEvent", {
                 "type": "mouseMoved",
-                "x": x0 + (x - x0) * i / 4,
-                "y": y0 + (y - y0) * i / 4,
-                "buttons": 0,
-                "pointerType": "mouse",
+                "x": start_x + (x - start_x) * t + random.uniform(-1.5, 1.5),
+                "y": start_y + (y - start_y) * t + random.uniform(-1.5, 1.5),
             })
-            time.sleep(0.04)
+            time.sleep(random.uniform(0.012, 0.035))
+        time.sleep(random.uniform(0.08, 0.22))
         self.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mousePressed",
-            "x": x,
-            "y": y,
-            "button": "left",
-            "buttons": 1,
-            "clickCount": 1,
-            "pointerType": "mouse",
+            "type": "mousePressed", "x": x, "y": y,
+            "button": "left", "clickCount": 1,
         })
-        time.sleep(0.08)
+        time.sleep(random.uniform(0.05, 0.13))
         self.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mouseReleased",
-            "x": x,
-            "y": y,
-            "button": "left",
-            "buttons": 0,
-            "clickCount": 1,
-            "pointerType": "mouse",
+            "type": "mouseReleased", "x": x, "y": y,
+            "button": "left", "clickCount": 1,
         })
 
     def _locate_checkbox(self):
@@ -352,6 +351,13 @@ class NodriverSession:
             subprocess.run(["xdotool", "mousemove", str(sx), str(sy)],
                            timeout=3, stderr=subprocess.DEVNULL)
             time.sleep(0.1)
+            try:
+                loc = subprocess.check_output(
+                    ["xdotool", "getmouselocation"], text=True, timeout=3
+                ).strip()
+                print(f"      📍 X11 光标实测: {loc}")
+            except Exception:
+                pass
             subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
             print(f"      🖱️  X11 真实点击 ({sx}, {sy}) 视口原点=({ox},{oy}) 来源={src}")
             return True
@@ -360,24 +366,27 @@ class NodriverSession:
             return False
 
     def uc_gui_click_captcha(self):
-        """模板匹配定位复选框后发真实鼠标事件，兼容深浅主题与 closed shadow DOM。"""
-        # Xvfb 下窗口可能未激活，CF 会忽略无焦点页面的点击
+        """优先用 TURNSTILE_HOOK 从 closed shadow DOM 取精确坐标，再发拟人 CDP 点击。"""
         try:
             self.execute_cdp_cmd("Page.bringToFront", {})
             self.execute_script("window.focus()")
         except Exception:
             pass
-        focus = self.execute_script("({hasFocus: document.hasFocus(), vis: document.visibilityState})") or {}
-        print(f"      🪟 页面焦点: {focus}")
+
+        target = self.execute_script("window.__kbTurnstileTarget || null")
+        if target and target.get("x") and target.get("y"):
+            x, y = target["x"], target["y"]
+            print(f"      🎯 shadow DOM 复选框坐标 ({x:.0f}, {y:.0f})")
+            self._click_viewport(x, y)
+            return True
+
         loc = self._locate_checkbox()
         if loc:
             x, y, score = loc
             print(f"      🎯 模板匹配复选框 ({x}, {y}) score={score:.2f}")
-            if not self._click_x11(x, y):
-                print("      ⚠️ X11 点击不可用，回退 CDP 点击")
-                self._click_viewport(x, y)
+            self._click_viewport(x, y)
             return True
-        print("      ⚠️ 深色模板未匹配到复选框，回退 nodriver verify_cf")
+        print("      ⚠️ 未定位到复选框，回退 nodriver verify_cf")
         try:
             self._call(self._tab.verify_cf())
             return True

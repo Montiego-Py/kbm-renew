@@ -92,6 +92,70 @@ def send_tg_message(status_icon, status_text, time_left=""):
         print(f"⚠️ Telegram 通知发送异常: {e}")
 
 #  页面注入脚本
+# 参考 flankeling/katabump-renew-multi：在页面脚本前注入，
+# 捕获 closed shadow root 内 checkbox 相对 iframe 的比例，并伪造 MouseEvent.screenX/Y 规避 CDP 合成点击检测
+_TURNSTILE_HOOK = r"""
+(() => {
+  const isTop = window.self === window.top;
+  if (!isTop) {
+    try {
+      const sx = 800 + Math.floor(Math.random() * 400);
+      const sy = 400 + Math.floor(Math.random() * 200);
+      Object.defineProperty(MouseEvent.prototype, 'screenX', { value: sx });
+      Object.defineProperty(MouseEvent.prototype, 'screenY', { value: sy });
+    } catch (e) {}
+  }
+  const original = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (init) {
+    const root = original.call(this, init);
+    if (root) {
+      const probe = () => {
+        if (!isTop) {
+          const cb = root.querySelector('input[type="checkbox"]');
+          if (!cb) return false;
+          const r = cb.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0 && window.innerWidth > 0 && window.innerHeight > 0) {
+            window.parent.postMessage({
+              __kbTurnstileRatio: {
+                xRatio: (r.left + r.width / 2) / window.innerWidth,
+                yRatio: (r.top + r.height / 2) / window.innerHeight
+              }
+            }, '*');
+            return true;
+          }
+        } else {
+          const f = root.querySelector('iframe');
+          if (!f) return false;
+          const r = f.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            window.__kbTurnstileBox = { x: r.left, y: r.top, w: r.width, h: r.height };
+            return true;
+          }
+        }
+        return false;
+      };
+      if (!probe()) {
+        const mo = new MutationObserver(() => { if (probe()) mo.disconnect(); });
+        mo.observe(root, { childList: true, subtree: true });
+      }
+    }
+    return root;
+  };
+  if (isTop) {
+    window.addEventListener('message', function (e) {
+      const d = e.data;
+      if (d && d.__kbTurnstileRatio && window.__kbTurnstileBox) {
+        const b = window.__kbTurnstileBox;
+        window.__kbTurnstileTarget = {
+          x: b.x + b.w * d.__kbTurnstileRatio.xRatio,
+          y: b.y + b.h * d.__kbTurnstileRatio.yRatio
+        };
+      }
+    });
+  }
+})();
+"""
+
 _EXISTS_JS = """
 (function(){
     return document.querySelector('input[name="cf-turnstile-response"]') !== null;
@@ -415,6 +479,18 @@ def handle_turnstile(sb) -> bool:
     except Exception:
         pass
 
+    # 注入 mousedown 监听，核对真实点击是否落在视口坐标 (343,507) 附近
+    _eval_js(sb, """
+    (function(){
+        if (window.__kbClickReady) return;
+        window.__kbClickReady = true;
+        window.__kbClickTrace = [];
+        document.addEventListener('mousedown', function(e){
+            window.__kbClickTrace.push({x: Math.round(e.clientX), y: Math.round(e.clientY)});
+        }, true);
+    })()
+    """)
+
     # 不再注入 _EXPAND_JS：min-width:max-content 会把页面横向撑爆并错位 Turnstile iframe 命中区域
     # 使用 SeleniumBase 内置 uc_gui_click_captcha（nodriver 下为 CDP 模板匹配点击）
     for attempt in range(6):
@@ -427,11 +503,15 @@ def handle_turnstile(sb) -> bool:
             print(f"  ⏳ 第 {attempt + 1} 次点击前挑战子帧缺失，短暂等待...")
             _wait_turnstile_checkbox(sb, timeout=10)
 
+        _eval_js(sb, "window.__kbClickTrace = []")
         print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
         try:
             sb.uc_gui_click_captcha()
         except Exception as e:
             print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
+        time.sleep(0.5)
+        trace = _eval_js(sb, "window.__kbClickTrace && window.__kbClickTrace.slice(-1)[0]")
+        print(f"  🎯 父页面 mousedown 落点: {trace}")
 
         # 等待验证结果（最多 8 秒）
         for _ in range(16):
@@ -901,6 +981,10 @@ def main():
         print("=" * 30)
 
         with make_session() as sb:
+            try:
+                sb.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": _TURNSTILE_HOOK})
+            except Exception as e:
+                print(f"  ⚠️ 注入 Turnstile hook 失败: {e}")
             try:
                 sb.open("https://api.ip.sb/ip")
                 print(f"📍  当前出口IP: {sb.get_text('body')}")
