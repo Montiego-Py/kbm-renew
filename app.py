@@ -174,10 +174,24 @@ _TS_STATE_JS = """
         widgetHtml: w ? (w.outerHTML || '').slice(0, 300) : null,
         iframes: iframes,
         cfResources: cfRes,
+        resErrors: window.__kbResErrors || [],
         tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
         lang: navigator.language,
         url: location.href
     };
+})()
+"""
+
+# 导航前注入：记录 iframe/script 资源加载失败，CF 未发 Timing-Allow-Origin 时 status 恒为 0，需靠该事件判定
+_TS_TRACE_INIT_JS = """
+(function(){
+    window.__kbResErrors = window.__kbResErrors || [];
+    window.addEventListener('error', function(e){
+        var t = e.target;
+        if (t && (t.tagName === 'IFRAME' || t.tagName === 'SCRIPT')) {
+            window.__kbResErrors.push(t.tagName + ':' + (t.src || '').slice(0, 160));
+        }
+    }, true);
 })()
 """
 
@@ -265,6 +279,30 @@ def _explain_ts_error(code):
     return f"{code} → {hint}"
 
 
+def _cdp_frames(sb):
+    """经 CDP 取完整帧树（含 shadow DOM 与跨域子帧）。"""
+    try:
+        tree = sb.execute_cdp_cmd("Page.getFrameTree", {})
+        frames = []
+
+        def _walk(node):
+            f = node.get("frame") or {}
+            frames.append(f)
+            for child in node.get("childFrames") or []:
+                _walk(child)
+
+        _walk(tree.get("frameTree", {}))
+        return frames
+    except Exception as e:
+        print(f"  ⚠️ 获取 frameTree 失败: {e}")
+        return []
+
+
+def _has_challenge_frame(sb):
+    """检查 CDP 帧树中是否存在 Cloudflare 挑战帧。"""
+    return any("challenges.cloudflare.com" in (f.get("url") or "") for f in _cdp_frames(sb))
+
+
 def _diag_turnstile(sb, tag=""):
     """读取父页面状态与 challenge iframe 内的 Turnstile 错误码，输出诊断结论。"""
     prefix = f"[{tag}] " if tag else ""
@@ -279,61 +317,50 @@ def _diag_turnstile(sb, tag=""):
     )
     print(f"  🔎 {prefix}widget: {state.get('widgetHtml')}")
     print(f"  🔎 {prefix}DOM iframes: {state.get('iframes')}")
-    print(f"  🔎 {prefix}CF资源加载: {state.get('cfResources')}")
+    print(f"  🔎 {prefix}CF资源加载(status=0 为跨域无 TAO 限制): {state.get('cfResources')}")
+    print(f"  🔎 {prefix}资源加载错误: {state.get('resErrors')}")
 
     # 父页面 JS 跨域无法读 challenge iframe，借 CDP 隔离世界读取错误码
     codes = set()
     snippets = []
-    all_frame_urls = []
-    try:
-        tree = sb.execute_cdp_cmd("Page.getFrameTree", {})
-        frames = []
-
-        def _walk(node):
-            f = node.get("frame") or {}
-            frames.append(f)
-            for child in node.get("childFrames") or []:
-                _walk(child)
-
-        _walk(tree.get("frameTree", {}))
-        all_frame_urls = [(f.get("id"), (f.get("url") or "")[:120]) for f in frames]
-        for frame in frames:
-            if "challenges.cloudflare.com" not in (frame.get("url") or ""):
+    frames = _cdp_frames(sb)
+    all_frame_urls = [(f.get("id"), (f.get("url") or "")[:120]) for f in frames]
+    for frame in frames:
+        furl = frame.get("url") or ""
+        if furl.startswith("https://dashboard.katabump.com"):
+            continue
+        try:
+            world = sb.execute_cdp_cmd("Page.createIsolatedWorld", {
+                "frameId": frame.get("id"),
+                "worldName": "kbTurnstileDiag",
+            })
+            res = sb.execute_cdp_cmd("Runtime.evaluate", {
+                "expression": _TS_IFRAME_DUMP_JS,
+                "contextId": world.get("executionContextId"),
+                "returnByValue": True,
+            })
+            raw = res.get("result", {}).get("value")
+            if not raw:
                 continue
-            try:
-                world = sb.execute_cdp_cmd("Page.createIsolatedWorld", {
-                    "frameId": frame.get("id"),
-                    "worldName": "kbTurnstileDiag",
-                })
-                res = sb.execute_cdp_cmd("Runtime.evaluate", {
-                    "expression": _TS_IFRAME_DUMP_JS,
-                    "contextId": world.get("executionContextId"),
-                    "returnByValue": True,
-                })
-                raw = res.get("result", {}).get("value")
-                if not raw:
-                    continue
-                data = json.loads(raw)
-                text = (data.get("text") or "").strip()
-                html = data.get("html") or ""
-                snippets.append((frame.get("url", "")[:100], text[:300]))
-                found = re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", text) or re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", html)
-                for code in found:
-                    if code[:3] in _TS_ERROR_FAMILIES:
-                        codes.add(code)
-            except Exception as e:
-                print(f"  ⚠️ {prefix}读取 challenge iframe 失败: {e}")
-    except Exception as e:
-        print(f"  ⚠️ {prefix}获取 frameTree 失败: {e}")
+            data = json.loads(raw)
+            text = (data.get("text") or "").strip()
+            html = data.get("html") or ""
+            snippets.append((furl[:100], text[:300]))
+            found = re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", text) or re.findall(r"\b(?:1|2|3|4|6)\d{5}\b", html)
+            for code in found:
+                if code[:3] in _TS_ERROR_FAMILIES:
+                    codes.add(code)
+        except Exception as e:
+            print(f"  ⚠️ {prefix}读取子帧失败: {e}")
 
     print(f"  🔎 {prefix}CDP frames: {all_frame_urls}")
     for url, text in snippets:
-        print(f"  🔎 {prefix}iframe: {url} text={text!r}")
+        print(f"  🔎 {prefix}子帧: {url} text={text!r}")
     if codes:
         for code in sorted(codes):
             print(f"  🚨 {prefix}Turnstile 错误码: {_explain_ts_error(code)}")
     elif not any("challenges.cloudflare.com" in u for _, u in all_frame_urls):
-        print(f"  🚨 {prefix}未加载 challenges.cloudflare.com 挑战帧（api.js 被挡/初始化失败/UC 重连中断）")
+        print(f"  🚨 {prefix}未加载 challenges.cloudflare.com 挑战帧（挑战请求失败/UC 重连中断/CF 静默拒绝）")
     else:
         print(f"  ℹ️ {prefix}未捕获到 Turnstile 错误码（点击未生效或页面已跳转）")
     return sorted(codes)
@@ -406,7 +433,12 @@ def login(sb, email=None, password=None) -> bool:
     email = email or EMAIL
     password = password or PASSWORD
     print(f"🌐 打开登录页面: {BASE_URL}/auth/login")
-    sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
+    try:
+        sb.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": _TS_TRACE_INIT_JS})
+    except Exception as e:
+        print(f"  ⚠️ 注入资源错误监听失败: {e}")
+    # reconnect_time 留足时间让 challenges.cloudflare.com 的挑战请求完成，避免 UC 重连将其打断
+    sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=15)
     time.sleep(8)
 
     # 先等待 Cloudflare 验证通过（最多等 30 秒）
@@ -436,6 +468,12 @@ def login(sb, email=None, password=None) -> bool:
             print(f"  当前标题: {page_title}")
             sb.save_screenshot("login_load_fail.png")
             return False
+
+    # 若挑战帧仍未加载，按 UC 模式重新导航一次（避免普通 refresh 丢失 UC 补丁）
+    if not _has_challenge_frame(sb):
+        print("🔄 挑战帧未加载，重试导航...")
+        sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=15)
+        time.sleep(8)
 
     print("🍪 关闭可能的 Cookie 弹窗...")
     try:
