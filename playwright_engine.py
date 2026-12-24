@@ -468,7 +468,7 @@ def _has_red_error_icon(im, cx, cy):
 def _field_has_text(im, cx, cy):
     lums = []
     for dy in (-7, 0, 7):
-        for dx in range(-70, 71, 3):
+        for dx in range(-130, 131, 3):
             x, y = cx + dx, cy + dy
             if 0 <= x < im.width and 0 <= y < im.height:
                 r, g, b = im.getpixel((x, y))
@@ -551,8 +551,8 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         f"--user-data-dir={user_data_dir}",
         "--no-first-run", "--no-default-browser-check",
         "--disable-dev-shm-usage",
+        "--disable-gpu",
         "--disable-quic",
-        "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader",
         "--enable-logging=stderr", "--v=0",
         "--window-size=1366,768", "--window-position=120,80",
         "--lang=en-US",
