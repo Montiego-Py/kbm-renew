@@ -598,11 +598,24 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
                 solved = True
                 break
             target = pos_now or (int(gx), int(gy))
-            print(f"检测到 Turnstile（无 CDP 模式），发送 X11 鼠标点击 第 {attempt + 1} 轮", flush=True)
+            print(f"检测到 Turnstile（无 CDP 模式），发送 X11 鼠标点击 第 {attempt + 1} 轮，目标=({target[0]},{target[1]})", flush=True)
             _x11_click(*target)
-            for _ in range(16):
+            loc = _x11_run(["xdotool", "getmouselocation", "--shell"])
+            if loc and loc.stdout:
+                loc_s = (loc.stdout.decode("utf-8", "ignore") if isinstance(loc.stdout, bytes) else loc.stdout).strip().replace("\n", " ")
+                wid_line = [l for l in loc_s.split() if l.startswith("WINDOW=")]
+                win_name = ""
+                if wid_line:
+                    wid = wid_line[0].split("=", 1)[1]
+                    wn = _x11_run(["xdotool", "getwindowname", wid])
+                    if wn and wn.stdout:
+                        win_name = (wn.stdout.decode("utf-8", "ignore") if isinstance(wn.stdout, bytes) else wn.stdout).strip()[:50]
+                print(f"  [diag] 点击后指针位置: {loc_s} 窗口名: {win_name}", flush=True)
+            for poll_i in range(16):
                 time.sleep(0.8)
                 im_after = _x11_shot(os.path.join(user_data_dir, "screen_ts_after.png"))
+                if attempt == 0 and poll_i in (1, 6):
+                    im_after.save(f"login_ts_after_{2 if poll_i == 1 else 6}s.png")
                 if _inner_green_ratio(im_after, int(target[0]), int(target[1])) > 0.2:
                     solved = True
                     break
