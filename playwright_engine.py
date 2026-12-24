@@ -358,26 +358,57 @@ def _x11_shot(path):
     return Image.open(path).convert("RGB")
 
 
-def _cf_logo_box(im):
+def _lum(p):
+    return (p[0] + p[1] + p[2]) / 3
+
+
+def _bright_run(im, y, x, max_len=450):
+    if x < 0 or x >= im.width or y < 0 or y >= im.height:
+        return 0
+    run = 0
+    while run < max_len and x + run < im.width and _lum(im.getpixel((x + run, y))) >= 205:
+        run += 1
+    return run
+
+
+def _find_widget_box(im):
+    """定位 Turnstile 控件外框 (x, y, w, h)，兼容深色线框和浅色白底块。"""
     w, h = im.size
-    pts = []
-    for y in range(int(h * 0.12), int(h * 0.95), 2):
-        for x in range(int(w * 0.3), int(w * 0.85), 2):
-            r, g, b = im.getpixel((x, y))
-            if r > 210 and 110 < g < 175 and b < 70:
-                pts.append((x, y))
-    if len(pts) < 30:
+    for y in range(int(h * 0.2), int(h * 0.85)):
+        x = int(w * 0.15)
+        end_x = int(w * 0.85)
+        while x < end_x:
+            if _lum(im.getpixel((x, y))) >= 210:
+                run = _bright_run(im, y, x)
+                if 280 <= run <= 400 and x + 8 < im.width:
+                    edge_l = _lum(im.getpixel((x + 5, y + 4))) if y + 4 < h else 0
+                    bh = None
+                    if edge_l < 120:
+                        for dy in range(56, 78):
+                            if y + dy < h and _lum(im.getpixel((x + 5, y + dy))) >= 205:
+                                bh = dy
+                                break
+                    else:
+                        for dy in range(56, 78):
+                            if y + dy + 2 < h and _lum(im.getpixel((x + 5, y + dy))) < 130 and _lum(im.getpixel((x + 5, y + dy + 1))) < 130:
+                                bh = dy
+                                break
+                    if bh:
+                        return (x, y, run, bh)
+            x += 1
+    return None
+
+
+def _checkbox_center_in_box(im, box):
+    if not box:
         return None
-    bins = {}
-    for x, y in pts:
-        k = (x // 12, y // 12)
-        bins[k] = bins.get(k, 0) + 1
-    best_k = max(bins, key=lambda k: bins[k])
-    cx, cy = best_k[0] * 12 + 6, best_k[1] * 12 + 6
-    near = [(x, y) for x, y in pts if abs(x - cx) <= 36 and abs(y - cy) <= 28]
-    xs = [p[0] for p in near]
-    ys = [p[1] for p in near]
-    return (min(xs), min(ys), max(xs), max(ys))
+    bx, by, bw, bh = box
+    cy_est = by + bh // 2
+    for cy in range(cy_est - 4, cy_est + 5):
+        for cx in range(bx + 14, bx + 24):
+            if _checkbox_border_at(im, cx, cy):
+                return (cx, cy)
+    return None
 
 
 def _is_cb_border(p):
@@ -404,17 +435,10 @@ def _checkbox_border_at(im, cx, cy):
     return abs(avg_b - avg_i) >= 40
 
 
-def _find_checkbox_at(im):
-    logo = _cf_logo_box(im)
-    if not logo:
-        return None, None
-    lx0, ly0 = logo[0], logo[1]
-    for dy in range(12, 24):
-        for dx in range(-308, -292):
-            cx, cy = lx0 + dx, ly0 + dy
-            if _checkbox_border_at(im, cx, cy):
-                return (cx, cy), logo
-    return None, logo
+def _field_positions(box):
+    bx, by, bw, bh = box
+    cx_mid = bx + bw // 2
+    return (cx_mid, by - 121), (cx_mid, by - 35), (cx_mid, by + 148)
 
 
 def _inner_green_ratio(im, cx, cy):
@@ -443,8 +467,8 @@ def _has_red_error_icon(im, cx, cy):
 
 def _field_has_text(im, cx, cy):
     lums = []
-    for dy in (-8, 0, 8):
-        for dx in range(-140, 141, 4):
+    for dy in (-7, 0, 7):
+        for dx in range(-70, 71, 3):
             x, y = cx + dx, cy + dy
             if 0 <= x < im.width and 0 <= y < im.height:
                 r, g, b = im.getpixel((x, y))
@@ -528,6 +552,7 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         "--no-first-run", "--no-default-browser-check",
         "--disable-dev-shm-usage",
         "--disable-quic",
+        "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader",
         "--enable-logging=stderr", "--v=0",
         "--window-size=1366,768", "--window-position=120,80",
         "--lang=en-US",
@@ -559,7 +584,8 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
 
     try:
         print(f"🧭 [阶段1] 启动无调试端口 Chrome 进行 X11 过盾 (TZ={env['TZ']})", flush=True)
-        cb_pos, logo = None, None
+        cb_pos = None
+        wbox = None
         im = None
         deadline = time.time() + 60
         reloaded = False
@@ -568,32 +594,30 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
             time.sleep(2)
             waited += 2
             im = _x11_shot(os.path.join(user_data_dir, "screen_poll.png"))
-            cb_pos, logo = _find_checkbox_at(im)
-            if logo:
-                cx0, cy0 = logo[0] - 302, int(round(logo[1] + 17))
+            wbox = _find_widget_box(im)
+            if wbox:
+                email_xy, pass_xy, _ = _field_positions(wbox)
+                cx0, cy0 = wbox[0] + 18, wbox[1] + wbox[3] // 2
                 if _inner_green_ratio(im, cx0, cy0) > 0.2:
                     print("✅ Turnstile 非交互自动通过", flush=True)
                     cb_pos = (cx0, cy0)
                     break
-            if cb_pos:
-                print(f"✅ 检测到可点击复选框位置: {cb_pos} (等待 {waited:.0f}s)", flush=True)
-                break
+                cb_pos = _checkbox_center_in_box(im, wbox)
+                if cb_pos:
+                    print(f"✅ 检测到可点击复选框位置: {cb_pos} (等待 {waited:.0f}s, 外框={wbox})", flush=True)
+                    break
             if waited >= 18 and not reloaded:
                 reloaded = True
                 print("⏳ 18s 未出现复选框（可能卡在非交互检测），刷新页面重试...", flush=True)
                 _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+r"])
                 waited = 0.0
-        if not cb_pos or not logo:
+        if not wbox or not cb_pos:
             if im is not None:
                 im.save("login_ts_notfound.png")
             _dump_console_errors()
-            return False, "未等到可点击的 Turnstile 复选框（超时 45s）", user_data_dir
+            return False, f"未等到可点击的 Turnstile 复选框（外框={wbox}, 超时）", user_data_dir
 
-        lx0, ly0 = logo[0], logo[1]
-        email_xy = (lx0 - 138, ly0 - 135)
-        pass_xy = (lx0 - 138, ly0 - 49)
-        btn_xy = (lx0 - 138, ly0 + 135)
-
+        email_xy, pass_xy, btn_xy = _field_positions(wbox)
         for label, pos, val in (("邮箱", email_xy, email), ("密码", pass_xy, password)):
             filled = False
             for _ in range(2):
@@ -615,6 +639,10 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
                 print(f"↻ 第 {attempt + 1} 轮前刷新页面并重新填写表单...", flush=True)
                 _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+r"])
                 time.sleep(10)
+            im_now = _x11_shot(os.path.join(user_data_dir, "screen_ts.png"))
+            wbox_now = _find_widget_box(im_now) or wbox
+            email_xy, pass_xy, btn_xy = _field_positions(wbox_now)
+            if attempt > 0:
                 for pos, val in ((email_xy, email), (pass_xy, password)):
                     _x11_click(*pos)
                     _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
@@ -622,20 +650,13 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
                     time.sleep(0.3)
                 subprocess.run(["bash", "-c", "printf '' | xclip -selection clipboard 2>/dev/null || true"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-
-            im_now = _x11_shot(os.path.join(user_data_dir, "screen_ts.png"))
-            pos_now, logo_now = _find_checkbox_at(im_now)
-            # 拟人鼠标在卡片周围游走后移到验证框附近悬停
-            hx, hy = pos_now if pos_now else (lx0 - 302, int(round(ly0 + 17)))
+                im_now = _x11_shot(os.path.join(user_data_dir, "screen_ts2.png"))
+            pos_now = _checkbox_center_in_box(im_now, wbox_now)
+            gx, gy = pos_now if pos_now else (wbox_now[0] + 18, wbox_now[1] + wbox_now[3] // 2)
+            hx, hy = gx, gy
             for mx, my in ((hx + 260, hy - 120), (hx + 140, hy - 60), (hx + 40, hy - 20), (hx + 8, hy - 4)):
                 _x11_run(["xdotool", "mousemove", str(int(mx)), str(int(my))])
                 time.sleep(0.25)
-            if logo_now:
-                lx0, ly0 = logo_now[0], logo_now[1]
-                btn_xy = (lx0 - 138, ly0 + 135)
-                gx, gy = pos_now if pos_now else (lx0 - 302, int(round(ly0 + 17)))
-            else:
-                gx, gy = cb_pos
             if _inner_green_ratio(im_now, int(gx), int(gy)) > 0.2:
                 solved = True
                 break
