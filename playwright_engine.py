@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Playwright + CDP 连接系统 Chrome，Turnstile 逻辑完全遵循 flankeling/katabump-renew-multi。"""
+"""Playwright + CDP 驱动 Chrome；Linux 登录页 Turnstile 用无调试端口的原生 Chrome + X11 键鼠完成。"""
 
 import asyncio
+import math
 import os
 import random
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -131,10 +133,13 @@ class _Element:
 class PlaywrightSession:
     """提供 app.py 所需 sb 接口，以及参考仓库的 Turnstile 方法。"""
 
-    def __init__(self, proxy=None, headless=False, timezone_id=None):
+    def __init__(self, proxy=None, headless=False, timezone_id=None, user_data_dir=None, use_default_context=False):
         self._proxy = proxy
         self._headless = headless
         self._timezone_id = timezone_id
+        self._user_data_dir = user_data_dir
+        self._use_default_context = use_default_context
+        self._owns_context = True
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
@@ -151,24 +156,30 @@ class PlaywrightSession:
         from playwright.async_api import async_playwright
         _bypass_local_proxy()
         port = _free_port()
-        self._proc = launch_chrome(_find_chrome(), port, tempfile.mkdtemp(prefix="kb_pw_"), self._proxy)
+        profile = self._user_data_dir or tempfile.mkdtemp(prefix="kb_pw_")
+        self._proc = launch_chrome(_find_chrome(), port, profile, self._proxy)
         self._playwright = self._call(async_playwright().start())
         self._browser = self._call(self._playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}"))
-        ctx_kwargs = {"viewport": {"width": 1440, "height": 900}, "locale": "en-US"}
-        if self._timezone_id:
-            ctx_kwargs["timezone_id"] = self._timezone_id
-        try:
-            self._context = self._call(self._browser.new_context(**ctx_kwargs))
-        except Exception:
-            ctx_kwargs.pop("timezone_id", None)
-            self._context = self._call(self._browser.new_context(**ctx_kwargs))
+        if self._use_default_context and self._browser.contexts:
+            # 默认持久化上下文才带得上第一阶段写入磁盘的登录 Cookie（new_context 是隔离会话）
+            self._context = self._browser.contexts[0]
+            self._owns_context = False
+        else:
+            ctx_kwargs = {"viewport": {"width": 1440, "height": 900}, "locale": "en-US"}
+            if self._timezone_id:
+                ctx_kwargs["timezone_id"] = self._timezone_id
+            try:
+                self._context = self._call(self._browser.new_context(**ctx_kwargs))
+            except Exception:
+                ctx_kwargs.pop("timezone_id", None)
+                self._context = self._call(self._browser.new_context(**ctx_kwargs))
         self._call(self._context.add_init_script(TURNSTILE_HOOK))
         self._page = self._call(self._context.new_page())
         return self
 
     def __exit__(self, *args):
         for coro in (
-            self._context.close() if self._context else None,
+            self._context.close() if (self._context and self._owns_context) else None,
             self._browser.close() if self._browser else None,
             self._playwright.stop() if self._playwright else None,
         ):
@@ -330,3 +341,265 @@ class PlaywrightSession:
     def press_keys(self, selector, keys):
         if keys == "\n":
             self._call(self._page.locator(selector).first.press("Enter"))
+
+
+# ===== Linux X11 无 CDP 登录（避开 Turnstile 对 --remote-debugging-port 的检测） =====
+
+def _x11_run(cmd, timeout=10):
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except Exception:
+        return None
+
+
+def _x11_shot(path):
+    from PIL import Image
+    subprocess.run(["scrot", "-o", str(path)], capture_output=True, timeout=15)
+    return Image.open(path).convert("RGB")
+
+
+def _cf_logo_box(im):
+    w, h = im.size
+    pts = []
+    for y in range(int(h * 0.38), int(h * 0.92), 2):
+        for x in range(int(w * 0.52), int(w * 0.85), 2):
+            r, g, b = im.getpixel((x, y))
+            if r > 210 and 110 < g < 175 and b < 70:
+                pts.append((x, y))
+    if len(pts) < 30:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _is_cb_border(p):
+    r, g, b = p
+    return max(r, g, b) - min(r, g, b) < 32 and 40 <= (r + g + b) / 3 <= 235
+
+
+def _checkbox_border_at(im, cx, cy):
+    h = 11
+    if cx - h < 0 or cy - h < 0 or cx + h >= im.width or cy + h >= im.height:
+        return False
+    top = sum(1 for dx in range(-h, h + 1) if _is_cb_border(im.getpixel((cx + dx, cy - h))))
+    bot = sum(1 for dx in range(-h, h + 1) if _is_cb_border(im.getpixel((cx + dx, cy + h))))
+    lef = sum(1 for dy in range(-h, h + 1) if _is_cb_border(im.getpixel((cx - h, cy + dy))))
+    rig = sum(1 for dy in range(-h, h + 1) if _is_cb_border(im.getpixel((cx + h, cy + dy))))
+    return min(top, bot, lef, rig) >= 18
+
+
+def _find_checkbox_at(im):
+    logo = _cf_logo_box(im)
+    if not logo:
+        return None, None
+    lx0, ly0 = logo[0], logo[1]
+    for dy in range(12, 24):
+        for dx in range(-308, -292):
+            cx, cy = lx0 + dx, ly0 + dy
+            if _checkbox_border_at(im, cx, cy):
+                return (cx, cy), logo
+    return None, logo
+
+
+def _inner_green_ratio(im, cx, cy):
+    pts = []
+    for dx in range(-6, 7, 2):
+        for dy in range(-6, 7, 2):
+            if 0 <= cx + dx < im.width and 0 <= cy + dy < im.height:
+                pts.append(im.getpixel((cx + dx, cy + dy)))
+    if not pts:
+        return 0.0
+    hit = sum(1 for r, g, b in pts if g > 120 and g - r > 25 and g - b > 10)
+    return hit / len(pts)
+
+
+def _field_has_text(im, cx, cy):
+    lums = []
+    for dy in (-8, 0, 8):
+        for dx in range(-140, 141, 4):
+            x, y = cx + dx, cy + dy
+            if 0 <= x < im.width and 0 <= y < im.height:
+                r, g, b = im.getpixel((x, y))
+                lums.append((r + g + b) / 3)
+    return bool(lums) and (max(lums) - min(lums) > 70)
+
+
+def _x11_click(sx, sy):
+    sx, sy = int(round(sx)), int(round(sy))
+    _x11_run(["xdotool", "mousemove", str(sx + 110), str(sy + 75)])
+    time.sleep(0.12)
+    for i in range(1, 21):
+        t = i / 20
+        e = 1 - (1 - t) ** 2
+        x = (sx + 110) - 110 * e + math.sin(t * math.pi) * 3
+        y = (sy + 75) - 75 * e - math.sin(t * math.pi) * 4
+        _x11_run(["xdotool", "mousemove", str(int(round(x))), str(int(round(y)))])
+        time.sleep(0.014)
+    time.sleep(0.2)
+    _x11_run(["xdotool", "mousedown", "1"])
+    time.sleep(0.085)
+    _x11_run(["xdotool", "mouseup", "1"])
+
+
+def _x11_paste(text):
+    p = subprocess.Popen(["xclip", "-selection", "clipboard"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        p.stdin.write(text.encode("utf-8"))
+        p.stdin.close()
+        p.wait(timeout=5)
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+    time.sleep(0.2)
+    _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+v"])
+    time.sleep(0.5)
+
+
+def _x11_window_titles():
+    r = _x11_run(["xdotool", "search", "--onlyvisible", "--name", "KataBump", "getwindowname", "%@"])
+    if not r:
+        return ""
+    return (r.stdout.decode("utf-8", "ignore") if isinstance(r.stdout, bytes) else str(r.stdout or ""))
+
+
+def _stop_proc_tree(proc):
+    if not proc:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            return
+    try:
+        proc.wait(timeout=8)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    time.sleep(2)
+
+
+def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=None, base_url="https://dashboard.katabump.com"):
+    """在无调试端口的原生 Chrome 上用 X11 系统键鼠完成登录；返回 (ok, reason, user_data_dir) 供第二阶段复用 Cookie。"""
+    user_data_dir = user_data_dir or tempfile.mkdtemp(prefix="kb_os_login_")
+    env = os.environ.copy()
+    env["TZ"] = timezone_id or env.get("TZ", "UTC")
+    env["no_proxy"] = env["NO_PROXY"] = "127.0.0.1,localhost"
+
+    args = [
+        _find_chrome(),
+        f"--user-data-dir={user_data_dir}",
+        "--no-first-run", "--no-default-browser-check",
+        "--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage",
+        "--window-size=1440,900", "--window-position=0,0",
+        "--disable-blink-features=AutomationControlled", "--lang=en-US",
+    ]
+    if proxy:
+        args.append(f"--proxy-server={proxy}")
+    args.append(base_url + "/auth/login")
+
+    proc = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        print(f"🧭 [阶段1] 启动无调试端口 Chrome 进行 X11 过盾 (TZ={env['TZ']})", flush=True)
+        cb_pos, logo = None, None
+        im = None
+        deadline = time.time() + 45
+        while time.time() < deadline:
+            time.sleep(2)
+            im = _x11_shot(os.path.join(user_data_dir, "screen_poll.png"))
+            cb_pos, logo = _find_checkbox_at(im)
+            if logo:
+                cx0, cy0 = logo[0] - 302, int(round(logo[1] + 17))
+                if _inner_green_ratio(im, cx0, cy0) > 0.2:
+                    print("✅ Turnstile 非交互自动通过", flush=True)
+                    cb_pos = (cx0, cy0)
+                    break
+            if cb_pos:
+                break
+        if not cb_pos or not logo:
+            if im is not None:
+                im.save("login_ts_notfound.png")
+            return False, "未等到可点击的 Turnstile 复选框（超时 45s）", user_data_dir
+
+        lx0, ly0 = logo[0], logo[1]
+        email_xy = (lx0 - 138, ly0 - 135)
+        pass_xy = (lx0 - 138, ly0 - 49)
+        btn_xy = (lx0 - 138, ly0 + 135)
+
+        for label, pos, val in (("邮箱", email_xy, email), ("密码", pass_xy, password)):
+            filled = False
+            for _ in range(2):
+                _x11_click(*pos)
+                _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
+                _x11_paste(val)
+                im_check = _x11_shot(os.path.join(user_data_dir, "screen_fill.png"))
+                if _field_has_text(im_check, int(pos[0]), int(pos[1])):
+                    filled = True
+                    break
+            print(f"  {'✅' if filled else '⚠️'} 填写{label}{'成功' if filled else '后未检测到字符（继续提交）'}", flush=True)
+
+        subprocess.run(["bash", "-c", "printf '' | xclip -selection clipboard 2>/dev/null || true"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+        solved = False
+        for attempt in range(3):
+            im_now = _x11_shot(os.path.join(user_data_dir, "screen_ts.png"))
+            pos_now, logo_now = _find_checkbox_at(im_now)
+            if logo_now:
+                lx0, ly0 = logo_now[0], logo_now[1]
+                btn_xy = (lx0 - 138, ly0 + 135)
+                gx, gy = pos_now if pos_now else (lx0 - 302, int(round(ly0 + 17)))
+            else:
+                gx, gy = cb_pos
+            if _inner_green_ratio(im_now, int(gx), int(gy)) > 0.2:
+                solved = True
+                break
+            target = pos_now or (int(gx), int(gy))
+            print(f"检测到 Turnstile（无 CDP 模式），发送 X11 鼠标点击 第 {attempt + 1} 轮", flush=True)
+            _x11_click(*target)
+            for _ in range(16):
+                time.sleep(0.8)
+                im_after = _x11_shot(os.path.join(user_data_dir, "screen_ts_after.png"))
+                if _inner_green_ratio(im_after, int(target[0]), int(target[1])) > 0.2:
+                    solved = True
+                    break
+            if solved:
+                print("✅ Turnstile 验证通过", flush=True)
+                im_after.save("login_ts_success.png")
+                break
+            print(f"⚠️ 登录页 Turnstile 第 {attempt + 1} 轮未通过，重试 WARN", flush=True)
+            time.sleep(1.5)
+
+        if not solved:
+            im_fail = _x11_shot(os.path.join(user_data_dir, "screen_ts_fail.png"))
+            im_fail.save("login_turnstile_fail.png")
+            return False, "Turnstile 3 轮点击后未出绿勾（X11 无 CDP 模式）", user_data_dir
+
+        print("🖱️ 提交登录表单...", flush=True)
+        _x11_click(*btn_xy)
+
+        deadline = time.time() + 25
+        last_title = ""
+        while time.time() < deadline:
+            time.sleep(1.5)
+            last_title = _x11_window_titles()
+            if "Dashboard" in last_title:
+                print(f"✅ 登录成功！(窗口标题: {last_title.strip().splitlines()[0][:80]})", flush=True)
+                time.sleep(3)
+                return True, "", user_data_dir
+
+        im_login_fail = _x11_shot(os.path.join(user_data_dir, "screen_login_fail.png"))
+        im_login_fail.save("login_failed.png")
+        short_title = last_title.strip().splitlines()[0][:60] if last_title.strip() else "(未知)"
+        return False, f"提交后 25s 未进入 Dashboard（当前标题: {short_title}）", user_data_dir
+    finally:
+        _stop_proc_tree(proc)
