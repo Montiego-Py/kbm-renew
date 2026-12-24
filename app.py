@@ -68,18 +68,21 @@ def send_tg_message(status_icon, status_text, time_left=""):
     if time_left:
         text += f"\n📝 详情: {str(time_left)[:300]}"
 
-    try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TG_CHAT_ID, "text": text},
-            timeout=10,
-        )
-        if r.status_code == 200:
-            print("📩 Telegram 通知发送成功！")
-        else:
+    for attempt in range(3):
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+                json={"chat_id": TG_CHAT_ID, "text": text},
+                timeout=10,
+            )
+            if r.status_code == 200:
+                print("📩 Telegram 通知发送成功！")
+                return
             print(f"⚠️ Telegram 通知发送失败: {r.text}")
-    except Exception as e:
-        print(f"⚠️ Telegram 通知发送异常: {e}")
+        except Exception as e:
+            print(f"⚠️ Telegram 通知发送异常: {e}")
+        if attempt < 2:
+            time.sleep(2)
 
 
 # ===== 自动续期 =====
