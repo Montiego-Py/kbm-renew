@@ -11,6 +11,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -81,13 +82,14 @@ def launch_chrome(executable, port, user_data_dir, proxy=None):
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
-        "--disable-gpu",
         "--window-size=1440,900",
         "--window-position=0,0",
-        "--disable-blink-features=AutomationControlled",
         "--lang=en-US",
         "about:blank",
     ]
+    if sys.platform.startswith("linux"):
+        # 无 GPU 容器里 Chrome 默认屏蔽 Mesa llvmpipe（WebGL=null），新版 managed challenge 会判高风险
+        args.extend(["--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl-egl"])
     if proxy:
         args.insert(1, f"--proxy-server={proxy}")
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -343,7 +345,7 @@ class PlaywrightSession:
             self._call(self._page.locator(selector).first.press("Enter"))
 
 
-# ===== Linux X11 无 CDP 登录（避开 Turnstile 对 --remote-debugging-port 的检测） =====
+# ===== Linux X11 登录（原生窗口 + X11 键鼠，登录后交给 CDP 接管） =====
 
 def _x11_run(cmd, timeout=10):
     try:
@@ -516,6 +518,27 @@ def _x11_window_titles():
     return (r.stdout.decode("utf-8", "ignore") if isinstance(r.stdout, bytes) else str(r.stdout or ""))
 
 
+def _x11_focus_chrome(timeout=10):
+    """CF 托管挑战只在页面有焦点时渲染交互挂件，新窗口必须显式激活/聚焦。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        wids = []
+        for pattern in (["--name", "KataBump"], ["--class", "[Cc]hrom"]):
+            r = _x11_run(["xdotool", "search", "--onlyvisible", *pattern])
+            if r and r.stdout:
+                out = r.stdout.decode("utf-8", "ignore") if isinstance(r.stdout, bytes) else str(r.stdout or "")
+                wids = [w for w in out.split() if w.strip()]
+                if wids:
+                    break
+        if wids:
+            wid = wids[-1]
+            _x11_run(["xdotool", "windowfocus", "--sync", wid], timeout=5)
+            _x11_run(["xdotool", "windowactivate", "--sync", wid], timeout=5)
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def _stop_proc_tree(proc):
     if not proc:
         return
@@ -551,8 +574,8 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         f"--user-data-dir={user_data_dir}",
         "--no-first-run", "--no-default-browser-check",
         "--disable-dev-shm-usage",
-        "--disable-gpu",
         "--disable-quic",
+        "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl-egl",
         "--enable-logging=stderr", "--v=0",
         "--window-size=1366,768", "--window-position=120,80",
         "--lang=en-US",
@@ -584,6 +607,8 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
 
     try:
         print(f"🧭 [阶段1] 启动无调试端口 Chrome 进行 X11 过盾 (TZ={env['TZ']})", flush=True)
+        if _x11_focus_chrome():
+            print("🪟 已激活 Chrome 窗口焦点", flush=True)
         cb_pos = None
         wbox = None
         im = None
@@ -653,6 +678,20 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
                 im_now = _x11_shot(os.path.join(user_data_dir, "screen_ts2.png"))
             pos_now = _checkbox_center_in_box(im_now, wbox_now)
             gx, gy = pos_now if pos_now else (wbox_now[0] + 18, wbox_now[1] + wbox_now[3] // 2)
+            # 先被动后点击：出口信誉好时 CF 会静默签发，不点击也能出绿勾
+            passive_solved = False
+            for _ in range(4):
+                if _inner_green_ratio(im_now, int(gx), int(gy)) > 0.2:
+                    passive_solved = True
+                    break
+                time.sleep(1)
+                im_now = _x11_shot(os.path.join(user_data_dir, "screen_ts_passive.png"))
+            if passive_solved:
+                solved = True
+                im_after = im_now
+                print("✅ Turnstile 静默签发通过（无需点击）", flush=True)
+                im_after.save("login_ts_success.png")
+                break
             hx, hy = gx, gy
             for mx, my in ((hx + 260, hy - 120), (hx + 140, hy - 60), (hx + 40, hy - 20), (hx + 8, hy - 4)):
                 _x11_run(["xdotool", "mousemove", str(int(mx)), str(int(my))])

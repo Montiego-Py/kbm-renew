@@ -22,7 +22,8 @@ jobs:
     - name: 🛠️ 安装系统依赖和python依赖
       run: |
         sudo apt-get update
-        sudo apt-get install -y xvfb jq fonts-noto-cjk xdotool xclip scrot openbox
+        sudo apt-get install -y xvfb jq fonts-noto-cjk xdotool xclip scrot openbox \
+          libgl1-mesa-dri libegl-mesa0 libglx-mesa0 libgl1 libegl1 libgles2
         pip install "playwright>=1.49,<2" "requests[socks]" pillow
         if ! command -v google-chrome >/dev/null 2>&1; then
           python -m playwright install --with-deps chrome
