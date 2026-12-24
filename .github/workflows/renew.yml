@@ -22,18 +22,18 @@ jobs:
     - name: 🛠️ 安装系统依赖和python依赖
       run: |
         sudo apt-get update
-        sudo apt-get install -y xvfb fonts-noto-cjk
+        sudo apt-get install -y xvfb jq fonts-noto-cjk
         pip install "playwright>=1.49,<2" "requests[socks]"
         if ! command -v google-chrome >/dev/null 2>&1; then
           python -m playwright install --with-deps chrome
         fi
 
-    - name: ⚙ 设置代理 (sing-box)
+    - name: ⚙ 设置代理 (sing-box TUN 全隧道)
       continue-on-error: true
       env:
         NODE_LINK: ${{ secrets.NODE_LINK }}
       run: |
-        bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+        bash setup_tun.sh
 
     - name: 🚀 运行续期脚本
       env:

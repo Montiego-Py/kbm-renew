@@ -565,11 +565,17 @@ def main():
                  or "http://127.0.0.1:1081")
     sb_kwargs = {"uc": True, "headless": False}
 
-    if IS_PROXY or http_proxy:
+    TUN_MODE = os.environ.get("TUN_MODE", "").lower() == "true"
+    sb_kwargs = {"uc": True, "headless": False}
+
+    if TUN_MODE:
+        print("🛣️  TUN 全隧道模式：Chrome 不设 --proxy-server，全局流量走 tun0")
+    elif IS_PROXY or http_proxy:
         print(f"🔗 挂载代理: {proxy_str}")
         sb_kwargs["proxy"] = proxy_str
     else:
         print("🌐 未使用代理，直连访问")
+    _probe_cf_network(sb_kwargs.get("proxy"))
     _probe_cf_network(sb_kwargs.get("proxy"))
 
     from playwright_engine import PlaywrightSession
