@@ -35,8 +35,7 @@ jq '{
     auto_route: true, strict_route: true, stack: "system", sniff: true
   }],
   outbounds: [.outbounds[] | select(.tag == "proxy")] + [
-    {type: "direct", tag: "direct"},
-    {type: "dns", tag: "dns-out"}
+    {type: "direct", tag: "direct"}
   ],
   dns: {
     servers: [{type: "udp", tag: "remote-dns", address: "1.1.1.1", detour: "proxy"}],
@@ -44,7 +43,7 @@ jq '{
   },
   route: {
     rules: [
-      {protocol: "dns", outbound: "dns-out"},
+      {protocol: "dns", action: "hijack-dns"},
       {ip_is_private: true, outbound: "direct"}
     ],
     auto_detect_interface: true,
