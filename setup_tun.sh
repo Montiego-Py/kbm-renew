@@ -5,9 +5,15 @@ export LC_ALL=C
 
 bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
-if [ "${IS_PROXY:-false}" != "true" ]; then
+# 注意：setup_proxy.sh 写的是 $GITHUB_ENV，当前 shell 读不到，直接按 NODE_LINK 判断
+if [ -z "${NODE_LINK:-}" ]; then
   echo "[INFO] 未配置 NODE_LINK，跳过 TUN，直连模式"
   exit 0
+fi
+
+if ! grep -q '"tag": *"proxy"' sing-box-config.json; then
+  echo "[ERROR] setup_proxy.sh 未生成 proxy outbound"
+  exit 1
 fi
 
 sudo modprobe tun || true
