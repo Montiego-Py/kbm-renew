@@ -45,7 +45,7 @@ jobs:
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       run: |
         xvfb-run --auto-servernum --server-args="-screen 0 1440x900x24" \
-          python3 app.py
+          python3 -u app.py
 
     # 更新时间到 time.txt, 避免仓库长期无提交导致定时任务被暂停
     - name: 🕒 更新运行时间

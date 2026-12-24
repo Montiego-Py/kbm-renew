@@ -131,9 +131,10 @@ class _Element:
 class PlaywrightSession:
     """提供 app.py 所需 sb 接口，以及参考仓库的 Turnstile 方法。"""
 
-    def __init__(self, proxy=None, headless=False):
+    def __init__(self, proxy=None, headless=False, timezone_id=None):
         self._proxy = proxy
         self._headless = headless
+        self._timezone_id = timezone_id
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
@@ -153,9 +154,14 @@ class PlaywrightSession:
         self._proc = launch_chrome(_find_chrome(), port, tempfile.mkdtemp(prefix="kb_pw_"), self._proxy)
         self._playwright = self._call(async_playwright().start())
         self._browser = self._call(self._playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}"))
-        self._context = self._call(self._browser.new_context(
-            viewport={"width": 1440, "height": 900}, locale="en-US",
-        ))
+        ctx_kwargs = {"viewport": {"width": 1440, "height": 900}, "locale": "en-US"}
+        if self._timezone_id:
+            ctx_kwargs["timezone_id"] = self._timezone_id
+        try:
+            self._context = self._call(self._browser.new_context(**ctx_kwargs))
+        except Exception:
+            ctx_kwargs.pop("timezone_id", None)
+            self._context = self._call(self._browser.new_context(**ctx_kwargs))
         self._call(self._context.add_init_script(TURNSTILE_HOOK))
         self._page = self._call(self._context.new_page())
         return self

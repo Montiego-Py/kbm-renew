@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import sys
 import time
 import requests
 
@@ -73,6 +74,8 @@ def send_tg_message(status_icon, status_text, time_left=""):
         f"👤 续期账户: {masked_email}\n"
         f"⏱️ 续期时间: {current_time_str}"
     )
+    if time_left:
+        text += f"\n📝 详情: {str(time_left)[:300]}"
 
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
     payload = {
@@ -181,7 +184,7 @@ def _login_feedback(sb):
         return ""
 
 
-def login(sb, email=None, password=None) -> bool:
+def login(sb, email=None, password=None) -> tuple[bool, str]:
     email = email or EMAIL
     password = password or PASSWORD
     print(f"🌐 打开登录页面: {BASE_URL}/auth/login")
@@ -214,7 +217,7 @@ def login(sb, email=None, password=None) -> bool:
             print(f"  当前 URL: {cur_url}")
             print(f"  当前标题: {page_title}")
             sb.save_screenshot("login_load_fail.png")
-            return False
+            return False, "登录页表单未加载"
 
     print("🍪 关闭可能的 Cookie 弹窗...")
     try:
@@ -259,12 +262,13 @@ def login(sb, email=None, password=None) -> bool:
     page_title = sb.get_title() or ""
     if cur_url.startswith(f"{BASE_URL}/dashboard") or "Dashboard | KataBump" in page_title.lower():
         print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {page_title})")
-        return True
+        return True, ""
         
     print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {page_title})")
-    print(f"  🔎 服务端反馈: {_login_feedback(sb) or '(无)'}")
+    feedback = _login_feedback(sb) or f"未跳转账户页 ({sb.get_current_url()})"
+    print(f"  🔎 服务端反馈: {feedback}")
     sb.save_screenshot("login_failed.png")
-    return False
+    return False, feedback
 
 # ===== 自动续期流程 =====
 
@@ -550,6 +554,22 @@ def _probe_cf_network(proxy_str):
         print(f"  ❌ CF api.js 探测失败 ({time.time()-t0:.1f}s): {e}")
 
 
+def _detect_exit_timezone(proxy_str=None):
+    """查询出口 IP 的 IANA 时区；trust_env=False 防止环境变量代理把 TUN 流量带回直连。"""
+    s = requests.Session()
+    s.trust_env = False
+    if proxy_str:
+        s.proxies.update({"http": proxy_str, "https": proxy_str})
+    try:
+        r = s.get("https://ipinfo.io/json", timeout=8)
+        tz = (r.json() or {}).get("timezone")
+        if isinstance(tz, str) and re.match(r'^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$', tz):
+            return tz
+    except Exception as e:
+        print(f"⚠️ 出口时区探测失败（不设置浏览器时区）: {e}")
+    return None
+
+
 #  脚本执行入口 (可选代理)
 def main():
     print("#" * 25)
@@ -566,8 +586,6 @@ def main():
     sb_kwargs = {"uc": True, "headless": False}
 
     TUN_MODE = os.environ.get("TUN_MODE", "").lower() == "true"
-    sb_kwargs = {"uc": True, "headless": False}
-
     if TUN_MODE:
         print("🛣️  TUN 全隧道模式：Chrome 不设 --proxy-server，全局流量走 tun0")
     elif IS_PROXY or http_proxy:
@@ -578,15 +596,20 @@ def main():
     _probe_cf_network(sb_kwargs.get("proxy"))
     _probe_cf_network(sb_kwargs.get("proxy"))
 
+    timezone_id = _detect_exit_timezone(sb_kwargs.get("proxy"))
+    if timezone_id:
+        print(f"🕒 浏览器时区跟随出口 IP: {timezone_id}")
+
     from playwright_engine import PlaywrightSession
     print("🧭 浏览器引擎: Playwright + 系统 Chrome (Turnstile 逻辑完全对齐 katabump-renew-multi)")
 
     accounts = load_accounts()
     if not accounts:
         print("❌ 未配置任何账号: 请设置 USERS_JSON 或 KATABUMP_EMAIL/KATABUMP_PASSWORD")
-        return
+        sys.exit(1)
 
     print(f"📋 共 {len(accounts)} 个账号待续期")
+    failed_logins = 0
     for idx, acct in enumerate(accounts, 1):
         global CURRENT_EMAIL
         CURRENT_EMAIL = acct["email"]
@@ -594,18 +617,24 @@ def main():
         print(f"📧 账号 {idx}/{len(accounts)}: {acct['email']}")
         print("=" * 30)
 
-        with PlaywrightSession(proxy=sb_kwargs.get("proxy")) as sb:
+        with PlaywrightSession(proxy=sb_kwargs.get("proxy"), timezone_id=timezone_id) as sb:
             try:
                 sb.open("https://api.ip.sb/ip")
                 print(f"📍  当前出口IP: {sb.get_text('body')}")
             except Exception:
                 pass
 
-            if login(sb, acct["email"], acct["password"]):
+            ok, reason = login(sb, acct["email"], acct["password"])
+            if ok:
                 renew_server(sb)   # 登录成功后自动续期
             else:
+                failed_logins += 1
                 print(f"\n❌ 账号 {acct['email']} 登录失败，终止后续续期操作。")
-                send_tg_message("❌", "登录失败", "未知")
+                send_tg_message("❌", "登录失败", reason)
+
+    if failed_logins:
+        print(f"❌ {failed_logins}/{len(accounts)} 个账号登录失败")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
