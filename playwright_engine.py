@@ -7,6 +7,7 @@ import asyncio
 import math
 import os
 import random
+import re
 import shutil
 import signal
 import socket
@@ -135,13 +136,16 @@ class _Element:
 class PlaywrightSession:
     """提供 app.py 所需 sb 接口，以及参考仓库的 Turnstile 方法。"""
 
-    def __init__(self, proxy=None, headless=False, timezone_id=None, user_data_dir=None, use_default_context=False):
+    def __init__(self, proxy=None, headless=False, timezone_id=None, user_data_dir=None,
+                 use_default_context=False, cdp_port=None):
         self._proxy = proxy
         self._headless = headless
         self._timezone_id = timezone_id
         self._user_data_dir = user_data_dir
         self._use_default_context = use_default_context
+        self._cdp_port = cdp_port
         self._owns_context = True
+        self._owns_browser = True
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
@@ -157,13 +161,25 @@ class PlaywrightSession:
     def __enter__(self):
         from playwright.async_api import async_playwright
         _bypass_local_proxy()
+        if self._cdp_port:
+            # 接管阶段1已登录的同一 Chrome 实例，Cookie/LocalStorage 不经过磁盘迁移
+            self._playwright = self._call(async_playwright().start())
+            self._browser = self._call(self._playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{self._cdp_port}"))
+            self._owns_browser = False
+            if self._browser.contexts:
+                self._context = self._browser.contexts[0]
+                self._owns_context = False
+            else:
+                self._context = self._call(self._browser.new_context())
+                self._owns_context = True
+            self._page = self._context.pages[0] if self._context.pages else self._call(self._context.new_page())
+            return self
         port = _free_port()
         profile = self._user_data_dir or tempfile.mkdtemp(prefix="kb_pw_")
         self._proc = launch_chrome(_find_chrome(), port, profile, self._proxy)
         self._playwright = self._call(async_playwright().start())
         self._browser = self._call(self._playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}"))
         if self._use_default_context and self._browser.contexts:
-            # 默认持久化上下文才带得上第一阶段写入磁盘的登录 Cookie（new_context 是隔离会话）
             self._context = self._browser.contexts[0]
             self._owns_context = False
         else:
@@ -182,7 +198,7 @@ class PlaywrightSession:
     def __exit__(self, *args):
         for coro in (
             self._context.close() if (self._context and self._owns_context) else None,
-            self._browser.close() if self._browser else None,
+            self._browser.close() if (self._browser and self._owns_browser) else None,
             self._playwright.stop() if self._playwright else None,
         ):
             if coro:
@@ -360,45 +376,51 @@ def _x11_shot(path):
     return Image.open(path).convert("RGB")
 
 
-def _lum(p):
-    return (p[0] + p[1] + p[2]) / 3
-
-
-def _bright_run(im, y, x, max_len=450):
-    if x < 0 or x >= im.width or y < 0 or y >= im.height:
-        return 0
-    run = 0
-    while run < max_len and x + run < im.width and _lum(im.getpixel((x + run, y))) >= 205:
-        run += 1
-    return run
+_BRIGHT_RUN_RE = re.compile(rb"[\xd2-\xff]+")
 
 
 def _find_widget_box(im):
-    """定位 Turnstile 控件外框 (x, y, w, h)，兼容深色线框和浅色白底块。"""
+    """定位 Turnstile 控件外框 (x, y, w, h)，兼容深色线框和浅色白底块（字节级扫描避免白屏卡死）。"""
     w, h = im.size
+    buf = im.convert("L").tobytes()
+    x0, x1 = int(w * 0.15), int(w * 0.85)
     for y in range(int(h * 0.2), int(h * 0.85)):
-        x = int(w * 0.15)
-        end_x = int(w * 0.85)
-        while x < end_x:
-            if _lum(im.getpixel((x, y))) >= 210:
-                run = _bright_run(im, y, x)
-                if 280 <= run <= 400 and x + 8 < im.width:
-                    edge_l = _lum(im.getpixel((x + 5, y + 4))) if y + 4 < h else 0
-                    bh = None
-                    if edge_l < 120:
-                        for dy in range(56, 78):
-                            if y + dy < h and _lum(im.getpixel((x + 5, y + dy))) >= 205:
-                                bh = dy
-                                break
-                    else:
-                        for dy in range(56, 78):
-                            if y + dy + 2 < h and _lum(im.getpixel((x + 5, y + dy))) < 130 and _lum(im.getpixel((x + 5, y + dy + 1))) < 130:
-                                bh = dy
-                                break
-                    if bh:
-                        return (x, y, run, bh)
-            x += 1
+        row = buf[y * w + x0:y * w + x1]
+        for m in _BRIGHT_RUN_RE.finditer(row):
+            x = x0 + m.start()
+            run = m.end() - m.start()
+            if run < 280 or run > 400 or x + 8 >= w:
+                continue
+            edge_l = buf[(y + 4) * w + x + 5] if y + 4 < h else 0
+            bh = None
+            if edge_l < 120:
+                for dy in range(56, 78):
+                    if y + dy < h and buf[(y + dy) * w + x + 5] >= 205:
+                        bh = dy
+                        break
+            else:
+                for dy in range(56, 78):
+                    if y + dy + 2 < h and buf[(y + dy) * w + x + 5] < 130 and buf[(y + dy + 1) * w + x + 5] < 130:
+                        bh = dy
+                        break
+            if bh:
+                return (x, y, run, bh)
     return None
+
+
+def _viewport_white_ratio(im):
+    """采样浏览器内容区（避开工具栏/滚动条/屏幕黑边），占比越高说明越接近纯白未绘制。"""
+    buf = im.convert("L").tobytes()
+    w, h = im.size
+    x0, x1 = max(0, int(w * 0.15)), min(w, int(w * 0.75))
+    y0, y1 = max(0, int(h * 0.2)), min(h, int(h * 0.78))
+    samples = 0
+    white = 0
+    for y in range(y0, y1, 16):
+        row = buf[y * w + x0:y * w + x1:16]
+        samples += len(row)
+        white += sum(1 for b in row if b > 240)
+    return white / samples if samples else 0.0
 
 
 def _checkbox_center_in_box(im, box):
@@ -562,20 +584,43 @@ def _stop_proc_tree(proc):
     time.sleep(2)
 
 
+_LOGIN_HANDLES = {}
+
+
+def close_login_browser(user_data_dir):
+    handles = _LOGIN_HANDLES.pop(user_data_dir, None)
+    if not handles:
+        return
+    proc, wm_proc, cf_log = handles
+    _stop_proc_tree(proc)
+    if wm_proc is not None:
+        try:
+            wm_proc.terminate()
+        except Exception:
+            pass
+    try:
+        cf_log.close()
+    except Exception:
+        pass
+
+
 def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=None, base_url="https://dashboard.katabump.com"):
-    """在无调试端口的原生 Chrome 上用 X11 系统键鼠完成登录；返回 (ok, reason, user_data_dir) 供第二阶段复用 Cookie。"""
+    """用 X11 系统键鼠过 Turnstile 登录；成功后保留浏览器并返回 (True, "", user_data_dir, cdp_port) 供阶段2直接 CDP 接管。"""
     user_data_dir = user_data_dir or tempfile.mkdtemp(prefix="kb_os_login_")
+    port = _free_port()
     env = os.environ.copy()
     env["TZ"] = timezone_id or env.get("TZ", "UTC")
     env["no_proxy"] = env["NO_PROXY"] = "127.0.0.1,localhost"
 
     args = [
         _find_chrome(),
+        f"--remote-debugging-port={port}",
         f"--user-data-dir={user_data_dir}",
         "--no-first-run", "--no-default-browser-check",
         "--disable-dev-shm-usage",
         "--disable-quic",
         "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl-egl",
+        "--disable-gpu-compositing",
         "--enable-logging=stderr", "--v=0",
         "--window-size=1366,768", "--window-position=120,80",
         "--lang=en-US",
@@ -605,23 +650,40 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         except Exception:
             pass
 
+    keep_alive = False
     try:
-        print(f"🧭 [阶段1] 启动无调试端口 Chrome 进行 X11 过盾 (TZ={env['TZ']})", flush=True)
+        print(f"🧭 [阶段1] 启动 Chrome 进行 X11 过盾登录 (TZ={env['TZ']}, cdp_port={port} 暂不连接)", flush=True)
         if _x11_focus_chrome():
             print("🪟 已激活 Chrome 窗口焦点", flush=True)
         cb_pos = None
         wbox = None
         im = None
-        deadline = time.time() + 60
+        deadline = time.time() + 75
         reloaded = False
+        white_hits = 0
+        white_reloads = 0
         waited = 0.0
         while time.time() < deadline:
             time.sleep(2)
             waited += 2
             im = _x11_shot(os.path.join(user_data_dir, "screen_poll.png"))
+            if _viewport_white_ratio(im) > 0.95:
+                white_hits += 1
+            else:
+                white_hits = 0
+            if white_hits >= 6:
+                if white_reloads < 1:
+                    white_reloads += 1
+                    white_hits = 0
+                    print("⚠️ 页面内容区持续白屏超 12s（未绘制/卡加载），刷新一次...", flush=True)
+                    _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+r"])
+                    continue
+                if white_reloads >= 1 and waited >= 36:
+                    im.save("login_ts_notfound.png")
+                    _dump_console_errors()
+                    return False, "页面持续白屏未绘制（刷新后仍空白），提前退出", user_data_dir, None
             wbox = _find_widget_box(im)
             if wbox:
-                email_xy, pass_xy, _ = _field_positions(wbox)
                 cx0, cy0 = wbox[0] + 18, wbox[1] + wbox[3] // 2
                 if _inner_green_ratio(im, cx0, cy0) > 0.2:
                     print("✅ Turnstile 非交互自动通过", flush=True)
@@ -631,16 +693,15 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
                 if cb_pos:
                     print(f"✅ 检测到可点击复选框位置: {cb_pos} (等待 {waited:.0f}s, 外框={wbox})", flush=True)
                     break
-            if waited >= 18 and not reloaded:
+            if waited >= 30 and not reloaded and wbox is None:
                 reloaded = True
-                print("⏳ 18s 未出现复选框（可能卡在非交互检测），刷新页面重试...", flush=True)
+                print("⏳ 30s 未出现挂件外框，刷新页面重试...", flush=True)
                 _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+r"])
-                waited = 0.0
         if not wbox or not cb_pos:
             if im is not None:
                 im.save("login_ts_notfound.png")
             _dump_console_errors()
-            return False, f"未等到可点击的 Turnstile 复选框（外框={wbox}, 超时）", user_data_dir
+            return False, f"未等到可点击的 Turnstile 复选框（外框={wbox}, 超时）", user_data_dir, None
 
         email_xy, pass_xy, btn_xy = _field_positions(wbox)
         for label, pos, val in (("邮箱", email_xy, email), ("密码", pass_xy, password)):
@@ -740,7 +801,7 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
             im_fail = _x11_shot(os.path.join(user_data_dir, "screen_ts_fail.png"))
             im_fail.save("login_turnstile_fail.png")
             _dump_console_errors()
-            return False, "Turnstile 3 轮点击后未出绿勾（X11 无 CDP 模式）", user_data_dir
+            return False, "Turnstile 3 轮点击后未出绿勾（X11 键鼠模式）", user_data_dir, None
 
         print("🖱️ 提交登录表单...", flush=True)
         _x11_click(*btn_xy)
@@ -753,21 +814,24 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
             if "Dashboard" in last_title:
                 print(f"✅ 登录成功！(窗口标题: {last_title.strip().splitlines()[0][:80]})", flush=True)
                 time.sleep(3)
-                return True, "", user_data_dir
+                _LOGIN_HANDLES[user_data_dir] = (proc, wm_proc, cf_log)
+                keep_alive = True
+                return True, "", user_data_dir, port
 
         im_login_fail = _x11_shot(os.path.join(user_data_dir, "screen_login_fail.png"))
         im_login_fail.save("login_failed.png")
         _dump_console_errors()
         short_title = last_title.strip().splitlines()[0][:60] if last_title.strip() else "(未知)"
-        return False, f"提交后 25s 未进入 Dashboard（当前标题: {short_title}）", user_data_dir
+        return False, f"提交后 25s 未进入 Dashboard（当前标题: {short_title}）", user_data_dir, None
     finally:
-        _stop_proc_tree(proc)
-        if wm_proc is not None:
+        if not keep_alive:
+            _stop_proc_tree(proc)
+            if wm_proc is not None:
+                try:
+                    wm_proc.terminate()
+                except Exception:
+                    pass
             try:
-                wm_proc.terminate()
+                cf_log.close()
             except Exception:
                 pass
-        try:
-            cf_log.close()
-        except Exception:
-            pass

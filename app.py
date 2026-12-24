@@ -612,8 +612,8 @@ def main():
     if timezone_id:
         print(f"🕒 浏览器时区跟随出口 IP: {timezone_id}")
 
-    from playwright_engine import PlaywrightSession, os_x11_login
-    print("🧭 登录方式: 无调试端口 Chrome + X11 系统键鼠过 Turnstile，登录后 CDP 接管续期")
+    from playwright_engine import PlaywrightSession, close_login_browser, os_x11_login
+    print("🧭 登录方式: X11 系统键鼠过 Turnstile 登录（阶段1不连 CDP），登录后 CDP 接管同一 Chrome 续期")
 
     accounts = load_accounts()
     if not accounts:
@@ -631,29 +631,32 @@ def main():
 
         ok, reason = False, "未执行"
         if os.name == "posix":
-            ok, reason, profile_dir = os_x11_login(
+            ok, reason, profile_dir, cdp_port = os_x11_login(
                 acct["email"], acct["password"],
                 proxy=sb_kwargs.get("proxy"), timezone_id=timezone_id, base_url=BASE_URL,
             )
-            if ok:
-                try:
-                    print("🧭 [阶段2] 复用登录会话启动 CDP 接管 Dashboard 续期...", flush=True)
-                    with PlaywrightSession(proxy=sb_kwargs.get("proxy"), timezone_id=timezone_id,
-                                           user_data_dir=profile_dir, use_default_context=True) as sb:
-                        sb.open(BASE_URL + "/dashboard")
-                        time.sleep(6)
-                        page_title = sb.get_title() or ""
-                        cur_url = (sb.get_current_url() or "").lower()
-                        print(f"📍  当前 URL: {sb.get_current_url()} | 出口IP: {_current_ip_text(sb)}")
-                        if "dashboard" in page_title.lower() or f"{BASE_URL}/dashboard" in cur_url:
-                            renew_server(sb)
-                        else:
-                            ok = False
-                            reason = f"登录会话复用失败（跳转后仍在登录页: {page_title}）"
-                except Exception as e:
-                    ok = False
-                    reason = f"续期阶段异常: {type(e).__name__}: {e}"[:200]
-            shutil.rmtree(profile_dir, ignore_errors=True)
+            try:
+                if ok:
+                    try:
+                        print("🧭 [阶段2] 通过 CDP 接管同一 Chrome 实例续期...", flush=True)
+                        with PlaywrightSession(proxy=sb_kwargs.get("proxy"), timezone_id=timezone_id,
+                                               cdp_port=cdp_port, use_default_context=True) as sb:
+                            sb.open(BASE_URL + "/dashboard")
+                            time.sleep(6)
+                            page_title = sb.get_title() or ""
+                            cur_url = (sb.get_current_url() or "").lower()
+                            print(f"📍  当前 URL: {sb.get_current_url()} | 标题: {page_title}", flush=True)
+                            if "dashboard" in page_title.lower() or f"{BASE_URL}/dashboard" in cur_url:
+                                renew_server(sb)
+                            else:
+                                ok = False
+                                reason = f"接管会话未进入 Dashboard（当前页面: {page_title} / {cur_url}）"
+                    except Exception as e:
+                        ok = False
+                        reason = f"续期阶段异常: {type(e).__name__}: {e}"[:200]
+            finally:
+                close_login_browser(profile_dir)
+                shutil.rmtree(profile_dir, ignore_errors=True)
         else:
             with PlaywrightSession(proxy=sb_kwargs.get("proxy"), timezone_id=timezone_id) as sb:
                 ok, reason = login(sb, acct["email"], acct["password"])
@@ -662,7 +665,7 @@ def main():
 
         if not ok:
             failed_logins += 1
-            print(f"\n❌ 账号 {acct['email']} 登录失败，终止后续续期操作。")
+            print(f"\n❌ 账号 {acct['email']} 登录失败，终止后续续期操作。原因: {reason}", flush=True)
             send_tg_message("❌", "登录失败", reason)
 
     if failed_logins:
