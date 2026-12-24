@@ -26,30 +26,42 @@ fi
 orig_ip=$(curl -s --max-time 10 https://api.ip.sb/ip || true)
 echo "🌐 原始出口IP: ${orig_ip:-unknown}"
 
-# 复用 setup_proxy.sh 解析好的 proxy outbound，改配 TUN 入站 + DNS 走代理 + 全局路由
+# 节点自身域名须由 local-dns 直连解析（remote-dns 依赖 proxy 出站，自举解析会死循环）
+# TUN 仅分配 IPv4，ipv4_only 防止返回 AAAA 后客户端尝试 IPv6 绕过隧道
 jq '{
   log: {level: "warn"},
   inbounds: [{
     type: "tun", tag: "tun-in", interface_name: "tun0",
-    inet4_address: "172.19.0.1/30",
-    auto_route: true, strict_route: true, stack: "system", sniff: true
+    address: ["172.19.0.1/30"],
+    auto_route: true, strict_route: true, stack: "system"
   }],
-  outbounds: [.outbounds[] | select(.tag == "proxy")] + [
+  outbounds: ([.outbounds[] | select(.tag == "proxy")] + [
     {type: "direct", tag: "direct"}
-  ],
+  ]),
   dns: {
-    servers: [{type: "udp", tag: "remote-dns", address: "1.1.1.1", detour: "proxy"}],
-    rules: [{outbound: "any", server: "remote-dns"}]
+    servers: [
+      {type: "local", tag: "local-dns", detour: "direct"},
+      {type: "udp", tag: "remote-dns", server: "1.1.1.1", detour: "proxy"}
+    ],
+    final: "remote-dns",
+    strategy: "ipv4_only"
   },
   route: {
     rules: [
+      {action: "sniff"},
       {protocol: "dns", action: "hijack-dns"},
       {ip_is_private: true, outbound: "direct"}
     ],
+    default_domain_resolver: "local-dns",
     auto_detect_interface: true,
     final: "proxy"
   }
 }' sing-box-config.json > /tmp/sing-box-tun.json
+
+if ! sudo ./sing-box check -c /tmp/sing-box-tun.json; then
+  echo "❌ sing-box TUN 配置校验失败"
+  exit 1
+fi
 
 pkill -f './sing-box run' 2>/dev/null || true
 sleep 2
