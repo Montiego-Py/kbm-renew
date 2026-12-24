@@ -361,15 +361,22 @@ def _x11_shot(path):
 def _cf_logo_box(im):
     w, h = im.size
     pts = []
-    for y in range(int(h * 0.38), int(h * 0.92), 2):
-        for x in range(int(w * 0.52), int(w * 0.85), 2):
+    for y in range(int(h * 0.12), int(h * 0.95), 2):
+        for x in range(int(w * 0.3), int(w * 0.85), 2):
             r, g, b = im.getpixel((x, y))
             if r > 210 and 110 < g < 175 and b < 70:
                 pts.append((x, y))
     if len(pts) < 30:
         return None
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
+    bins = {}
+    for x, y in pts:
+        k = (x // 12, y // 12)
+        bins[k] = bins.get(k, 0) + 1
+    best_k = max(bins, key=lambda k: bins[k])
+    cx, cy = best_k[0] * 12 + 6, best_k[1] * 12 + 6
+    near = [(x, y) for x, y in pts if abs(x - cx) <= 36 and abs(y - cy) <= 28]
+    xs = [p[0] for p in near]
+    ys = [p[1] for p in near]
     return (min(xs), min(ys), max(xs), max(ys))
 
 
@@ -522,8 +529,8 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         "--disable-dev-shm-usage",
         "--disable-quic",
         "--enable-logging=stderr", "--v=0",
-        "--window-size=1440,900", "--window-position=0,0",
-        "--disable-blink-features=AutomationControlled", "--lang=en-US",
+        "--window-size=1366,768", "--window-position=120,80",
+        "--lang=en-US",
     ]
     if not os.path.exists("/opt/google/chrome/chrome-sandbox"):
         args.append("--no-sandbox")
@@ -532,6 +539,10 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
     args.append(base_url + "/auth/login")
 
     console_path = os.path.join(user_data_dir, "chrome_console.log")
+    wm_proc = None
+    if shutil.which("openbox"):
+        wm_proc = subprocess.Popen(["openbox"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
     cf_log = open(console_path, "wb")
     proc = subprocess.Popen(args, env=env, stdout=cf_log, stderr=cf_log, start_new_session=True)
 
@@ -600,8 +611,25 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
 
         solved = False
         for attempt in range(3):
+            if attempt > 0:
+                print(f"↻ 第 {attempt + 1} 轮前刷新页面并重新填写表单...", flush=True)
+                _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+r"])
+                time.sleep(10)
+                for pos, val in ((email_xy, email), (pass_xy, password)):
+                    _x11_click(*pos)
+                    _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
+                    _x11_paste(val)
+                    time.sleep(0.3)
+                subprocess.run(["bash", "-c", "printf '' | xclip -selection clipboard 2>/dev/null || true"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
             im_now = _x11_shot(os.path.join(user_data_dir, "screen_ts.png"))
             pos_now, logo_now = _find_checkbox_at(im_now)
+            # 拟人鼠标在卡片周围游走后移到验证框附近悬停
+            hx, hy = pos_now if pos_now else (lx0 - 302, int(round(ly0 + 17)))
+            for mx, my in ((hx + 260, hy - 120), (hx + 140, hy - 60), (hx + 40, hy - 20), (hx + 8, hy - 4)):
+                _x11_run(["xdotool", "mousemove", str(int(mx)), str(int(my))])
+                time.sleep(0.25)
             if logo_now:
                 lx0, ly0 = logo_now[0], logo_now[1]
                 btn_xy = (lx0 - 138, ly0 + 135)
@@ -674,6 +702,11 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         return False, f"提交后 25s 未进入 Dashboard（当前标题: {short_title}）", user_data_dir
     finally:
         _stop_proc_tree(proc)
+        if wm_proc is not None:
+            try:
+                wm_proc.terminate()
+            except Exception:
+                pass
         try:
             cf_log.close()
         except Exception:
