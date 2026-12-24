@@ -422,6 +422,18 @@ def _inner_green_ratio(im, cx, cy):
     return hit / len(pts)
 
 
+def _has_red_error_icon(im, cx, cy):
+    # Turnstile Verification failed 左侧红色圆形感叹号
+    for dy in range(-8, 9):
+        for dx in range(-8, 9):
+            x, y = cx + dx, cy + dy
+            if 0 <= x < im.width and 0 <= y < im.height:
+                r, g, b = im.getpixel((x, y))
+                if r > 180 and g < 90 and b < 90:
+                    return True
+    return False
+
+
 def _field_has_text(im, cx, cy):
     lums = []
     for dy in (-8, 0, 8):
@@ -507,12 +519,14 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         _find_chrome(),
         f"--user-data-dir={user_data_dir}",
         "--no-first-run", "--no-default-browser-check",
-        "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+        "--disable-dev-shm-usage",
         "--disable-quic",
         "--enable-logging=stderr", "--v=0",
         "--window-size=1440,900", "--window-position=0,0",
         "--disable-blink-features=AutomationControlled", "--lang=en-US",
     ]
+    if not os.path.exists("/opt/google/chrome/chrome-sandbox"):
+        args.append("--no-sandbox")
     if proxy:
         args.append(f"--proxy-server={proxy}")
     args.append(base_url + "/auth/login")
@@ -611,13 +625,21 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
                     if wn and wn.stdout:
                         win_name = (wn.stdout.decode("utf-8", "ignore") if isinstance(wn.stdout, bytes) else wn.stdout).strip()[:50]
                 print(f"  [diag] 点击后指针位置: {loc_s} 窗口名: {win_name}", flush=True)
+            troubleshoot_saved = False
             for poll_i in range(16):
                 time.sleep(0.8)
                 im_after = _x11_shot(os.path.join(user_data_dir, "screen_ts_after.png"))
-                if attempt == 0 and poll_i in (1, 6):
-                    im_after.save(f"login_ts_after_{2 if poll_i == 1 else 6}s.png")
-                if _inner_green_ratio(im_after, int(target[0]), int(target[1])) > 0.2:
+                tx, ty = int(target[0]), int(target[1])
+                if _inner_green_ratio(im_after, tx, ty) > 0.2:
                     solved = True
+                    break
+                if not troubleshoot_saved and _has_red_error_icon(im_after, tx, ty):
+                    troubleshoot_saved = True
+                    print("⚠️ 检测到 Verification failed 红标，点击 Troubleshoot 抓取错误码...", flush=True)
+                    _x11_click(tx + 55, ty + 7)
+                    time.sleep(2)
+                    im_ts = _x11_shot(os.path.join(user_data_dir, "screen_ts_ts.png"))
+                    im_ts.save("login_ts_troubleshoot.png")
                     break
             if solved:
                 print("✅ Turnstile 验证通过", flush=True)
