@@ -68,10 +68,7 @@ jobs:
       with:
         name: katabump-login-screenshots
         path: |
-          login_turnstile_fail.png
-          login_before_click.png
-          login_failed.png
-          login_load_fail.png
+          login_*.png
         if-no-files-found: ignore
         retention-days: 7
 

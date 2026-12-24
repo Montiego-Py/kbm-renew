@@ -386,7 +386,15 @@ def _checkbox_border_at(im, cx, cy):
     bot = sum(1 for dx in range(-h, h + 1) if _is_cb_border(im.getpixel((cx + dx, cy + h))))
     lef = sum(1 for dy in range(-h, h + 1) if _is_cb_border(im.getpixel((cx - h, cy + dy))))
     rig = sum(1 for dy in range(-h, h + 1) if _is_cb_border(im.getpixel((cx + h, cy + dy))))
-    return min(top, bot, lef, rig) >= 18
+    if min(top, bot, lef, rig) < 18:
+        return False
+    border_pts = ([im.getpixel((cx + dx, cy - h)) for dx in range(-h, h + 1)]
+                  + [im.getpixel((cx + dx, cy + h)) for dx in range(-h, h + 1)])
+    inner_pts = [im.getpixel((cx + dx, cy + dy)) for dx in (-5, 0, 5) for dy in (-5, 0, 5)]
+    avg_b = sum(sum(c) / 3 for c in border_pts) / len(border_pts)
+    avg_i = sum(sum(c) / 3 for c in inner_pts) / len(inner_pts)
+    # 复选框边框与内部必须有明显明暗对比，排除转圈点或纯色块误匹配
+    return abs(avg_b - avg_i) >= 40
 
 
 def _find_checkbox_at(im):
@@ -499,7 +507,9 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         _find_chrome(),
         f"--user-data-dir={user_data_dir}",
         "--no-first-run", "--no-default-browser-check",
-        "--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage",
+        "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+        "--disable-quic",
+        "--enable-logging=stderr", "--v=0",
         "--window-size=1440,900", "--window-position=0,0",
         "--disable-blink-features=AutomationControlled", "--lang=en-US",
     ]
@@ -507,14 +517,31 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         args.append(f"--proxy-server={proxy}")
     args.append(base_url + "/auth/login")
 
-    proc = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    console_path = os.path.join(user_data_dir, "chrome_console.log")
+    cf_log = open(console_path, "wb")
+    proc = subprocess.Popen(args, env=env, stdout=cf_log, stderr=cf_log, start_new_session=True)
+
+    def _dump_console_errors():
+        try:
+            lines = open(console_path, errors="ignore").read().splitlines()
+            picked = [ln for ln in lines if any(k in ln for k in ("CONSOLE", "ERROR", "net_error", "SSL", "WebGL"))][-25:]
+            if picked:
+                print("  --- Chrome stderr/console 摘要 ---", flush=True)
+                for ln in picked:
+                    print("  | " + ln[:240], flush=True)
+        except Exception:
+            pass
+
     try:
         print(f"🧭 [阶段1] 启动无调试端口 Chrome 进行 X11 过盾 (TZ={env['TZ']})", flush=True)
         cb_pos, logo = None, None
         im = None
-        deadline = time.time() + 45
+        deadline = time.time() + 60
+        reloaded = False
+        waited = 0.0
         while time.time() < deadline:
             time.sleep(2)
+            waited += 2
             im = _x11_shot(os.path.join(user_data_dir, "screen_poll.png"))
             cb_pos, logo = _find_checkbox_at(im)
             if logo:
@@ -524,10 +551,17 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
                     cb_pos = (cx0, cy0)
                     break
             if cb_pos:
+                print(f"✅ 检测到可点击复选框位置: {cb_pos} (等待 {waited:.0f}s)", flush=True)
                 break
+            if waited >= 18 and not reloaded:
+                reloaded = True
+                print("⏳ 18s 未出现复选框（可能卡在非交互检测），刷新页面重试...", flush=True)
+                _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+r"])
+                waited = 0.0
         if not cb_pos or not logo:
             if im is not None:
                 im.save("login_ts_notfound.png")
+            _dump_console_errors()
             return False, "未等到可点击的 Turnstile 复选框（超时 45s）", user_data_dir
 
         lx0, ly0 = logo[0], logo[1]
@@ -582,6 +616,7 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         if not solved:
             im_fail = _x11_shot(os.path.join(user_data_dir, "screen_ts_fail.png"))
             im_fail.save("login_turnstile_fail.png")
+            _dump_console_errors()
             return False, "Turnstile 3 轮点击后未出绿勾（X11 无 CDP 模式）", user_data_dir
 
         print("🖱️ 提交登录表单...", flush=True)
@@ -599,7 +634,12 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
 
         im_login_fail = _x11_shot(os.path.join(user_data_dir, "screen_login_fail.png"))
         im_login_fail.save("login_failed.png")
+        _dump_console_errors()
         short_title = last_title.strip().splitlines()[0][:60] if last_title.strip() else "(未知)"
         return False, f"提交后 25s 未进入 Dashboard（当前标题: {short_title}）", user_data_dir
     finally:
         _stop_proc_tree(proc)
+        try:
+            cf_log.close()
+        except Exception:
+            pass
