@@ -2,7 +2,7 @@ name: Katabump Auto Renew
 
 on:
   schedule:
-  - cron: '55 2 * * *'  # 每天 UTC 0点 (北京时间 8点) 运行,根据服务到期时间自行修改
+  - cron: '28 1,13 * * *'  # 北京时间 09:28 / 21:28 (UTC 01:28 / 13:28) 各运行一次，避开整点降低排队概率
   workflow_dispatch: # 允许手动触发
 
 jobs:
@@ -11,7 +11,7 @@ jobs:
     permissions:
       actions: write
       contents: write
-    
+
     steps:
     - uses: actions/checkout@v6
     - name: ⚙ 设置 Python
@@ -22,19 +22,12 @@ jobs:
     - name: 🛠️ 安装系统依赖和python依赖
       run: |
         sudo apt-get update
-        sudo apt-get install -y xvfb jq fonts-noto-cjk xdotool xclip scrot openbox \
+        sudo apt-get install -y xvfb fonts-noto-cjk xdotool xclip scrot openbox \
           libgl1-mesa-dri libegl-mesa0 libglx-mesa0 libgl1 libegl1 libgles2
-        pip install "playwright>=1.49,<2" "requests[socks]" pillow
+        pip install "playwright>=1.49,<2" requests pillow
         if ! command -v google-chrome >/dev/null 2>&1; then
           python -m playwright install --with-deps chrome
         fi
-
-    - name: ⚙ 设置代理 (sing-box TUN 全隧道)
-      continue-on-error: true
-      env:
-        NODE_LINK: ${{ secrets.NODE_LINK }}
-      run: |
-        bash setup_tun.sh
 
     - name: 🚀 运行续期脚本
       env:
@@ -64,12 +57,11 @@ jobs:
         fi
 
     - name: 📸 上传失败截图
-      if: always()
+      if: failure()
       uses: actions/upload-artifact@v6
       with:
         name: katabump-login-screenshots
-        path: |
-          login_*.png
+        path: login_*.png
         if-no-files-found: ignore
         retention-days: 7
 

@@ -1,61 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Playwright + CDP 驱动 Chrome；Linux 登录页 Turnstile 用无调试端口的原生 Chrome + X11 键鼠完成。"""
+"""X11 系统键鼠过登录页 Turnstile，登录后通过 CDP 接管同一 Chrome 实例完成续期。"""
 
 import asyncio
 import math
 import os
-import random
 import re
 import shutil
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
-import urllib.request
-
-# 与 flankeling/katabump-renew-multi/src/renew.py 完全一致
-TURNSTILE_HOOK = r"""
-(() => {
-  if (window.self === window.top) return;
-  try {
-    const sx = 800 + Math.floor(Math.random() * 400);
-    const sy = 400 + Math.floor(Math.random() * 200);
-    Object.defineProperty(MouseEvent.prototype, 'screenX', { value: sx });
-    Object.defineProperty(MouseEvent.prototype, 'screenY', { value: sy });
-  } catch (e) {}
-  try {
-    const original = Element.prototype.attachShadow;
-    Element.prototype.attachShadow = function (init) {
-      const root = original.call(this, init);
-      if (root) {
-        const probe = () => {
-          const cb = root.querySelector('input[type="checkbox"]');
-          if (!cb) return false;
-          const r = cb.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0 && window.innerWidth > 0 && window.innerHeight > 0) {
-            window.__turnstile_data = {
-              xRatio: (r.left + r.width / 2) / window.innerWidth,
-              yRatio: (r.top + r.height / 2) / window.innerHeight
-            };
-            return true;
-          }
-          return false;
-        };
-        if (!probe()) {
-          const mo = new MutationObserver(() => { if (probe()) mo.disconnect(); });
-          mo.observe(root, { childList: true, subtree: true });
-        }
-      }
-      return root;
-    };
-  } catch (e) {}
-})();
-"""
 
 
 def _free_port():
@@ -70,44 +28,6 @@ def _find_chrome():
         if path:
             return path
     raise RuntimeError("未找到系统 Chrome，请在 workflow 中安装 google-chrome")
-
-
-def launch_chrome(executable, port, user_data_dir, proxy=None):
-    """与参考仓库 launch_chrome 一致，仅补充本地 CDP 探测绕过 HTTP_PROXY。"""
-    args = [
-        executable,
-        f"--remote-debugging-port={port}",
-        f"--user-data-dir={user_data_dir}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--window-size=1440,900",
-        "--window-position=0,0",
-        "--lang=en-US",
-        "about:blank",
-    ]
-    if sys.platform.startswith("linux"):
-        # 无 GPU 容器里 Chrome 默认屏蔽 Mesa llvmpipe（WebGL=null），新版 managed challenge 会判高风险
-        args.extend(["--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl-egl"])
-    if proxy:
-        args.insert(1, f"--proxy-server={proxy}")
-    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    deadline = time.time() + 45
-    while time.time() < deadline:
-        try:
-            with opener.open(f"http://127.0.0.1:{port}/json/version", timeout=2) as resp:
-                if resp.status == 200:
-                    print(f"  🚀 Chrome CDP 已就绪 (port={port}, proxy={proxy or '直连'})")
-                    return proc
-        except Exception:
-            pass
-        if proc.poll() is not None:
-            break
-        time.sleep(0.5)
-    raise RuntimeError("Chrome 未能启动远程调试端口（检查 xvfb-run / 依赖是否齐全）")
 
 
 def _bypass_local_proxy():
@@ -129,27 +49,15 @@ class _Element:
     def click(self):
         return self._session._call(self._locator.click())
 
-    def get_attribute(self, name):
-        return self._session._call(self._locator.get_attribute(name))
-
 
 class PlaywrightSession:
-    """提供 app.py 所需 sb 接口，以及参考仓库的 Turnstile 方法。"""
+    """CDP 接管已登录的 Chrome 默认上下文（不关闭浏览器，生命周期由 close_login_browser 管理）。"""
 
-    def __init__(self, proxy=None, headless=False, timezone_id=None, user_data_dir=None,
-                 use_default_context=False, cdp_port=None):
-        self._proxy = proxy
-        self._headless = headless
-        self._timezone_id = timezone_id
-        self._user_data_dir = user_data_dir
-        self._use_default_context = use_default_context
+    def __init__(self, cdp_port):
         self._cdp_port = cdp_port
-        self._owns_context = True
-        self._owns_browser = True
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
-        self._proc = None
         self._playwright = None
         self._browser = None
         self._context = None
@@ -161,58 +69,18 @@ class PlaywrightSession:
     def __enter__(self):
         from playwright.async_api import async_playwright
         _bypass_local_proxy()
-        if self._cdp_port:
-            # 接管阶段1已登录的同一 Chrome 实例，Cookie/LocalStorage 不经过磁盘迁移
-            self._playwright = self._call(async_playwright().start())
-            self._browser = self._call(self._playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{self._cdp_port}"))
-            self._owns_browser = False
-            if self._browser.contexts:
-                self._context = self._browser.contexts[0]
-                self._owns_context = False
-            else:
-                self._context = self._call(self._browser.new_context())
-                self._owns_context = True
-            self._page = self._context.pages[0] if self._context.pages else self._call(self._context.new_page())
-            return self
-        port = _free_port()
-        profile = self._user_data_dir or tempfile.mkdtemp(prefix="kb_pw_")
-        self._proc = launch_chrome(_find_chrome(), port, profile, self._proxy)
         self._playwright = self._call(async_playwright().start())
-        self._browser = self._call(self._playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}"))
-        if self._use_default_context and self._browser.contexts:
-            self._context = self._browser.contexts[0]
-            self._owns_context = False
-        else:
-            ctx_kwargs = {"viewport": {"width": 1440, "height": 900}, "locale": "en-US"}
-            if self._timezone_id:
-                ctx_kwargs["timezone_id"] = self._timezone_id
-            try:
-                self._context = self._call(self._browser.new_context(**ctx_kwargs))
-            except Exception:
-                ctx_kwargs.pop("timezone_id", None)
-                self._context = self._call(self._browser.new_context(**ctx_kwargs))
-        self._call(self._context.add_init_script(TURNSTILE_HOOK))
-        self._page = self._call(self._context.new_page())
+        self._browser = self._call(
+            self._playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{self._cdp_port}")
+        )
+        self._context = self._browser.contexts[0]
+        self._page = self._context.pages[0] if self._context.pages else self._call(self._context.new_page())
         return self
 
     def __exit__(self, *args):
-        for coro in (
-            self._context.close() if (self._context and self._owns_context) else None,
-            self._browser.close() if (self._browser and self._owns_browser) else None,
-            self._playwright.stop() if self._playwright else None,
-        ):
-            if coro:
-                try:
-                    self._call(coro)
-                except Exception:
-                    pass
-        try:
-            if self._proc and self._proc.poll() is None:
-                self._proc.terminate()
-                self._proc.wait(timeout=10)
-        except Exception:
+        if self._playwright:
             try:
-                self._proc.kill()
+                self._call(self._playwright.stop())
             except Exception:
                 pass
         try:
@@ -221,125 +89,17 @@ class PlaywrightSession:
         except Exception:
             pass
 
-    # ---- 参考仓库 Turnstile 实现（完全一致） ----
-    async def _find_turnstile_target(self):
-        for frame in self._page.frames:
-            try:
-                data = await frame.evaluate("() => window.__turnstile_data || null")
-                if not data:
-                    continue
-                element = await frame.frame_element()
-                if element is None:
-                    continue
-                box = await element.bounding_box()
-                if not box:
-                    continue
-                x = box["x"] + box["width"] * float(data["xRatio"])
-                y = box["y"] + box["height"] * float(data["yRatio"])
-                return x, y
-            except Exception:
-                continue
-        return None
-
-    async def _cdp_click(self, x, y):
-        session = await self._context.new_cdp_session(self._page)
-        try:
-            start_x = x + random.uniform(70, 150)
-            start_y = y + random.uniform(45, 110)
-            steps = random.randint(6, 12)
-            for step in range(1, steps + 1):
-                t = step / steps
-                await session.send("Input.dispatchMouseEvent", {
-                    "type": "mouseMoved",
-                    "x": start_x + (x - start_x) * t + random.uniform(-1.5, 1.5),
-                    "y": start_y + (y - start_y) * t + random.uniform(-1.5, 1.5),
-                })
-                await asyncio.sleep(random.uniform(0.012, 0.035))
-            await asyncio.sleep(random.uniform(0.08, 0.22))
-            await session.send("Input.dispatchMouseEvent", {
-                "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1,
-            })
-            await asyncio.sleep(random.uniform(0.05, 0.13))
-            await session.send("Input.dispatchMouseEvent", {
-                "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1,
-            })
-        finally:
-            await session.detach()
-
-    async def _solve_turnstile(self, max_wait=15):
-        deadline = time.time() + max_wait
-        while time.time() < deadline:
-            target = await self._find_turnstile_target()
-            if target:
-                print("检测到 Turnstile，发送真实鼠标点击")
-                await self._cdp_click(*target)
-                for _ in range(14):
-                    try:
-                        solved = await self._page.evaluate("""() => {
-                          const el = document.querySelector('input[name="cf-turnstile-response"]');
-                          return !!(el && el.value && el.value.length > 20);
-                        }""")
-                        if solved:
-                            print("Turnstile 验证通过")
-                            return True
-                    except Exception:
-                        pass
-                    await asyncio.sleep(0.7)
-                return False
-            await asyncio.sleep(0.6)
-        return None
-
-    async def _turnstile_ready(self):
-        try:
-            return bool(await self._page.evaluate("""() => {
-              const el = document.querySelector('input[name="cf-turnstile-response"]');
-              return !el || !!(el.value && el.value.length > 20);
-            }"""))
-        except Exception:
-            return True
-
-    def find_turnstile_target(self):
-        return self._call(self._find_turnstile_target())
-
-    def solve_turnstile(self, max_wait=15):
-        return self._call(self._solve_turnstile(max_wait))
-
-    def turnstile_ready(self):
-        return self._call(self._turnstile_ready())
-
-    # ---- sb 风格接口 ----
-    async def _cdp(self, cmd, params=None):
-        session = await self._context.new_cdp_session(self._page)
-        try:
-            return await session.send(cmd, params or {})
-        finally:
-            await session.detach()
-
-    def execute_cdp_cmd(self, cmd, params=None):
-        return self._call(self._cdp(cmd, params))
-
-    def execute_script(self, expression):
-        return self._call(self._page.evaluate(expression))
-
     def open(self, url):
         return self._call(self._page.goto(url))
 
-    def uc_open_with_reconnect(self, url, reconnect_time=0):
-        self.open(url)
-        if reconnect_time:
-            time.sleep(reconnect_time)
+    def execute_script(self, expression):
+        return self._call(self._page.evaluate(expression))
 
     def get_current_url(self):
         return self._page.url or ""
 
     def get_title(self):
         return self._call(self._page.title()) or ""
-
-    def get_page_source(self):
-        return self._call(self._page.content())
-
-    def get_text(self, selector):
-        return self._call(self._page.locator(selector).first.inner_text()) or ""
 
     def save_screenshot(self, path):
         return self._call(self._page.screenshot(path=str(path), full_page=True))
@@ -353,15 +113,8 @@ class PlaywrightSession:
         self._call(loc.wait_for(state="attached", timeout=timeout * 1000))
         return _Element(self, loc)
 
-    def wait_for_element(self, selector, timeout=10):
-        return self.find_element(selector, timeout=timeout)
 
-    def press_keys(self, selector, keys):
-        if keys == "\n":
-            self._call(self._page.locator(selector).first.press("Enter"))
-
-
-# ===== Linux X11 登录（原生窗口 + X11 键鼠，登录后交给 CDP 接管） =====
+# ===== X11 图像定位与键鼠输入 =====
 
 def _x11_run(cmd, timeout=10):
     try:
@@ -477,18 +230,6 @@ def _inner_green_ratio(im, cx, cy):
     return hit / len(pts)
 
 
-def _has_red_error_icon(im, cx, cy):
-    # Turnstile Verification failed 左侧红色圆形感叹号
-    for dy in range(-8, 9):
-        for dx in range(-8, 9):
-            x, y = cx + dx, cy + dy
-            if 0 <= x < im.width and 0 <= y < im.height:
-                r, g, b = im.getpixel((x, y))
-                if r > 180 and g < 90 and b < 90:
-                    return True
-    return False
-
-
 def _field_has_text(im, cx, cy):
     lums = []
     for dy in (-7, 0, 7):
@@ -531,6 +272,16 @@ def _x11_paste(text):
     time.sleep(0.2)
     _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+v"])
     time.sleep(0.5)
+
+
+def _clear_clipboard():
+    subprocess.run(["xclip", "-selection", "clipboard"], input=b"", capture_output=True, timeout=5)
+
+
+def _x11_fill_field(pos, text):
+    _x11_click(*pos)
+    _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
+    _x11_paste(text)
 
 
 def _x11_window_titles():
@@ -591,21 +342,35 @@ def close_login_browser(user_data_dir):
     handles = _LOGIN_HANDLES.pop(user_data_dir, None)
     if not handles:
         return
-    proc, wm_proc, cf_log = handles
+    proc, wm_proc = handles
     _stop_proc_tree(proc)
     if wm_proc is not None:
         try:
             wm_proc.terminate()
         except Exception:
             pass
-    try:
-        cf_log.close()
-    except Exception:
-        pass
+
+
+def _fill_login_fields(user_data_dir, email_xy, pass_xy, email, password, verify=True):
+    for label, pos, val in (("邮箱", email_xy, email), ("密码", pass_xy, password)):
+        filled = False
+        for _ in range(2 if verify else 1):
+            _x11_fill_field(pos, val)
+            if not verify:
+                time.sleep(0.3)
+                filled = True
+                break
+            im_check = _x11_shot(os.path.join(user_data_dir, "screen_fill.png"))
+            if _field_has_text(im_check, int(pos[0]), int(pos[1])):
+                filled = True
+                break
+        if verify:
+            print(f"  {'✅' if filled else '⚠️'} 填写{label}{'成功' if filled else '后未检测到字符（继续提交）'}", flush=True)
+    _clear_clipboard()
 
 
 def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=None, base_url="https://dashboard.katabump.com"):
-    """用 X11 系统键鼠过 Turnstile 登录；成功后保留浏览器并返回 (True, "", user_data_dir, cdp_port) 供阶段2直接 CDP 接管。"""
+    """用 X11 系统键鼠过 Turnstile 登录；成功后保留浏览器并返回 (True, "", user_data_dir, cdp_port) 供 CDP 接管。"""
     user_data_dir = user_data_dir or tempfile.mkdtemp(prefix="kb_os_login_")
     port = _free_port()
     env = os.environ.copy()
@@ -621,7 +386,6 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         "--disable-quic",
         "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl-egl",
         "--disable-gpu-compositing",
-        "--enable-logging=stderr", "--v=0",
         "--window-size=1366,768", "--window-position=120,80",
         "--lang=en-US",
     ]
@@ -631,28 +395,15 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         args.append(f"--proxy-server={proxy}")
     args.append(base_url + "/auth/login")
 
-    console_path = os.path.join(user_data_dir, "chrome_console.log")
     wm_proc = None
     if shutil.which("openbox"):
         wm_proc = subprocess.Popen(["openbox"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1.5)
-    cf_log = open(console_path, "wb")
-    proc = subprocess.Popen(args, env=env, stdout=cf_log, stderr=cf_log, start_new_session=True)
-
-    def _dump_console_errors():
-        try:
-            lines = open(console_path, errors="ignore").read().splitlines()
-            picked = [ln for ln in lines if any(k in ln for k in ("CONSOLE", "ERROR", "net_error", "SSL", "WebGL"))][-25:]
-            if picked:
-                print("  --- Chrome stderr/console 摘要 ---", flush=True)
-                for ln in picked:
-                    print("  | " + ln[:240], flush=True)
-        except Exception:
-            pass
+    proc = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
     keep_alive = False
     try:
-        print(f"🧭 [阶段1] 启动 Chrome 进行 X11 过盾登录 (TZ={env['TZ']}, cdp_port={port} 暂不连接)", flush=True)
+        print(f"🧭 [阶段1] 启动 Chrome 进行 X11 过盾登录 (TZ={env['TZ']})", flush=True)
         if _x11_focus_chrome():
             print("🪟 已激活 Chrome 窗口焦点", flush=True)
         cb_pos = None
@@ -667,20 +418,16 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
             time.sleep(2)
             waited += 2
             im = _x11_shot(os.path.join(user_data_dir, "screen_poll.png"))
-            if _viewport_white_ratio(im) > 0.95:
-                white_hits += 1
-            else:
-                white_hits = 0
+            white_hits = white_hits + 1 if _viewport_white_ratio(im) > 0.95 else 0
             if white_hits >= 6:
                 if white_reloads < 1:
                     white_reloads += 1
                     white_hits = 0
-                    print("⚠️ 页面内容区持续白屏超 12s（未绘制/卡加载），刷新一次...", flush=True)
+                    print("⚠️ 页面持续白屏超 12s，刷新一次...", flush=True)
                     _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+r"])
                     continue
-                if white_reloads >= 1 and waited >= 36:
+                if waited >= 36:
                     im.save("login_ts_notfound.png")
-                    _dump_console_errors()
                     return False, "页面持续白屏未绘制（刷新后仍空白），提前退出", user_data_dir, None
             wbox = _find_widget_box(im)
             if wbox:
@@ -700,24 +447,10 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
         if not wbox or not cb_pos:
             if im is not None:
                 im.save("login_ts_notfound.png")
-            _dump_console_errors()
             return False, f"未等到可点击的 Turnstile 复选框（外框={wbox}, 超时）", user_data_dir, None
 
         email_xy, pass_xy, btn_xy = _field_positions(wbox)
-        for label, pos, val in (("邮箱", email_xy, email), ("密码", pass_xy, password)):
-            filled = False
-            for _ in range(2):
-                _x11_click(*pos)
-                _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
-                _x11_paste(val)
-                im_check = _x11_shot(os.path.join(user_data_dir, "screen_fill.png"))
-                if _field_has_text(im_check, int(pos[0]), int(pos[1])):
-                    filled = True
-                    break
-            print(f"  {'✅' if filled else '⚠️'} 填写{label}{'成功' if filled else '后未检测到字符（继续提交）'}", flush=True)
-
-        subprocess.run(["bash", "-c", "printf '' | xclip -selection clipboard 2>/dev/null || true"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        _fill_login_fields(user_data_dir, email_xy, pass_xy, email, password, verify=True)
 
         solved = False
         for attempt in range(3):
@@ -729,16 +462,11 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
             wbox_now = _find_widget_box(im_now) or wbox
             email_xy, pass_xy, btn_xy = _field_positions(wbox_now)
             if attempt > 0:
-                for pos, val in ((email_xy, email), (pass_xy, password)):
-                    _x11_click(*pos)
-                    _x11_run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
-                    _x11_paste(val)
-                    time.sleep(0.3)
-                subprocess.run(["bash", "-c", "printf '' | xclip -selection clipboard 2>/dev/null || true"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                _fill_login_fields(user_data_dir, email_xy, pass_xy, email, password, verify=False)
                 im_now = _x11_shot(os.path.join(user_data_dir, "screen_ts2.png"))
             pos_now = _checkbox_center_in_box(im_now, wbox_now)
             gx, gy = pos_now if pos_now else (wbox_now[0] + 18, wbox_now[1] + wbox_now[3] // 2)
+
             # 先被动后点击：出口信誉好时 CF 会静默签发，不点击也能出绿勾
             passive_solved = False
             for _ in range(4):
@@ -749,59 +477,34 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
                 im_now = _x11_shot(os.path.join(user_data_dir, "screen_ts_passive.png"))
             if passive_solved:
                 solved = True
-                im_after = im_now
                 print("✅ Turnstile 静默签发通过（无需点击）", flush=True)
-                im_after.save("login_ts_success.png")
                 break
-            hx, hy = gx, gy
-            for mx, my in ((hx + 260, hy - 120), (hx + 140, hy - 60), (hx + 40, hy - 20), (hx + 8, hy - 4)):
+
+            for mx, my in ((gx + 260, gy - 120), (gx + 140, gy - 60), (gx + 40, gy - 20), (gx + 8, gy - 4)):
                 _x11_run(["xdotool", "mousemove", str(int(mx)), str(int(my))])
                 time.sleep(0.25)
             if _inner_green_ratio(im_now, int(gx), int(gy)) > 0.2:
                 solved = True
                 break
-            target = pos_now or (int(gx), int(gy))
-            print(f"检测到 Turnstile（无 CDP 模式），发送 X11 鼠标点击 第 {attempt + 1} 轮，目标=({target[0]},{target[1]})", flush=True)
+
+            target = (int(pos_now[0]), int(pos_now[1])) if pos_now else (int(gx), int(gy))
+            print(f"Turnstile 第 {attempt + 1} 轮 X11 点击，目标={target}", flush=True)
             _x11_click(*target)
-            loc = _x11_run(["xdotool", "getmouselocation", "--shell"])
-            if loc and loc.stdout:
-                loc_s = (loc.stdout.decode("utf-8", "ignore") if isinstance(loc.stdout, bytes) else loc.stdout).strip().replace("\n", " ")
-                wid_line = [l for l in loc_s.split() if l.startswith("WINDOW=")]
-                win_name = ""
-                if wid_line:
-                    wid = wid_line[0].split("=", 1)[1]
-                    wn = _x11_run(["xdotool", "getwindowname", wid])
-                    if wn and wn.stdout:
-                        win_name = (wn.stdout.decode("utf-8", "ignore") if isinstance(wn.stdout, bytes) else wn.stdout).strip()[:50]
-                print(f"  [diag] 点击后指针位置: {loc_s} 窗口名: {win_name}", flush=True)
-            troubleshoot_saved = False
-            for poll_i in range(16):
+            for _ in range(16):
                 time.sleep(0.8)
                 im_after = _x11_shot(os.path.join(user_data_dir, "screen_ts_after.png"))
-                tx, ty = int(target[0]), int(target[1])
-                if _inner_green_ratio(im_after, tx, ty) > 0.2:
+                if _inner_green_ratio(im_after, target[0], target[1]) > 0.2:
                     solved = True
-                    break
-                if not troubleshoot_saved and _has_red_error_icon(im_after, tx, ty):
-                    troubleshoot_saved = True
-                    print("⚠️ 检测到 Verification failed 红标，点击 Troubleshoot 抓取错误码...", flush=True)
-                    _x11_click(tx + 55, ty + 7)
-                    time.sleep(2)
-                    im_ts = _x11_shot(os.path.join(user_data_dir, "screen_ts_ts.png"))
-                    im_ts.save("login_ts_troubleshoot.png")
                     break
             if solved:
                 print("✅ Turnstile 验证通过", flush=True)
-                im_after.save("login_ts_success.png")
                 break
-            print(f"⚠️ 登录页 Turnstile 第 {attempt + 1} 轮未通过，重试 WARN", flush=True)
+            print(f"⚠️ 登录页 Turnstile 第 {attempt + 1} 轮未通过，重试", flush=True)
             time.sleep(1.5)
 
         if not solved:
-            im_fail = _x11_shot(os.path.join(user_data_dir, "screen_ts_fail.png"))
-            im_fail.save("login_turnstile_fail.png")
-            _dump_console_errors()
-            return False, "Turnstile 3 轮点击后未出绿勾（X11 键鼠模式）", user_data_dir, None
+            _x11_shot(os.path.join(user_data_dir, "screen_ts_fail.png")).save("login_turnstile_fail.png")
+            return False, "Turnstile 3 轮后仍未通过", user_data_dir, None
 
         print("🖱️ 提交登录表单...", flush=True)
         _x11_click(*btn_xy)
@@ -814,13 +517,11 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
             if "Dashboard" in last_title:
                 print(f"✅ 登录成功！(窗口标题: {last_title.strip().splitlines()[0][:80]})", flush=True)
                 time.sleep(3)
-                _LOGIN_HANDLES[user_data_dir] = (proc, wm_proc, cf_log)
+                _LOGIN_HANDLES[user_data_dir] = (proc, wm_proc)
                 keep_alive = True
                 return True, "", user_data_dir, port
 
-        im_login_fail = _x11_shot(os.path.join(user_data_dir, "screen_login_fail.png"))
-        im_login_fail.save("login_failed.png")
-        _dump_console_errors()
+        _x11_shot(os.path.join(user_data_dir, "screen_login_fail.png")).save("login_failed.png")
         short_title = last_title.strip().splitlines()[0][:60] if last_title.strip() else "(未知)"
         return False, f"提交后 25s 未进入 Dashboard（当前标题: {short_title}）", user_data_dir, None
     finally:
@@ -831,7 +532,3 @@ def os_x11_login(email, password, proxy=None, user_data_dir=None, timezone_id=No
                     wm_proc.terminate()
                 except Exception:
                     pass
-            try:
-                cf_log.close()
-            except Exception:
-                pass
