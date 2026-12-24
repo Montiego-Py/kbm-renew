@@ -13,7 +13,6 @@
 | USERS_JSON         | ❌ 可选  | 多账号 JSON（配置后优先于单账号，格式见下）        |
 | KATABUMP_EMAIL     | ❌ 可选  | katabump 登录邮箱（未配置 USERS_JSON 时使用）      |
 | KATABUMP_PASSWORD  | ❌ 可选  | katabump 登录密码（未配置 USERS_JSON 时使用）      |
-| BROWSER_ENGINE     | ❌ 可选  | 浏览器引擎：`seleniumbase`（默认）或 `nodriver`（纯 CDP，指纹更干净）|
 | NODE_LINK          | ❌ 可选  | 代理分享链接（与 HTTP_PROXY 二选一）vless:// vmess:// tuic:// hysteria2:// anttls:// socks5:// |
 | HTTP_PROXY         | ❌ 可选  | HTTP(S) 代理地址，如 http://127.0.0.1:7890（脚本优先读取）|
 | TG_BOT_TOKEN       | ❌ 可选  | Telegram Bot Token（用于发送通知）                     |
@@ -53,3 +52,4 @@
 ## 🙏 鸣谢
 
 - 过盾与续期方案参考自 [eooce/katabump-renew](https://github.com/eooce/katabump-renew)，感谢原作者 [eooce](https://github.com/eooce) 的分享与维护。
+- Turnstile 复选框点击实现来自 [flankeling/katabump-renew-multi](https://github.com/flankeling/katabump-renew-multi)。

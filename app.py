@@ -7,8 +7,6 @@ import re
 import time
 import requests
 
-# 浏览器引擎: seleniumbase (默认) 或 nodriver (纯 CDP 指纹更干净)
-BROWSER_ENGINE = os.environ.get("BROWSER_ENGINE", "seleniumbase").strip().lower()
 
 # 从环境变量获取账号密码和 TG 配置
 EMAIL        = os.environ.get("KATABUMP_EMAIL") or ""    # 登录邮箱(单账号模式)
@@ -92,81 +90,7 @@ def send_tg_message(status_icon, status_text, time_left=""):
         print(f"⚠️ Telegram 通知发送异常: {e}")
 
 #  页面注入脚本
-# 参考 flankeling/katabump-renew-multi：在页面脚本前注入，
-# 捕获 closed shadow root 内 checkbox 相对 iframe 的比例，并伪造 MouseEvent.screenX/Y 规避 CDP 合成点击检测
-_TURNSTILE_HOOK = r"""
-(() => {
-  const isTop = window.self === window.top;
-  if (!isTop) {
-    try {
-      const sx = 800 + Math.floor(Math.random() * 400);
-      const sy = 400 + Math.floor(Math.random() * 200);
-      Object.defineProperty(MouseEvent.prototype, 'screenX', { value: sx });
-      Object.defineProperty(MouseEvent.prototype, 'screenY', { value: sy });
-    } catch (e) {}
-  }
-  const original = Element.prototype.attachShadow;
-  Element.prototype.attachShadow = function (init) {
-    const root = original.call(this, init);
-    if (root) {
-      const probe = () => {
-        if (!isTop) {
-          const cb = root.querySelector('input[type="checkbox"]');
-          if (!cb) return false;
-          const r = cb.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0 && window.innerWidth > 0 && window.innerHeight > 0) {
-            window.__turnstile_data = {
-              xRatio: (r.left + r.width / 2) / window.innerWidth,
-              yRatio: (r.top + r.height / 2) / window.innerHeight
-            };
-            window.parent.postMessage({ __kbTurnstileRatio: window.__turnstile_data }, '*');
-            return true;
-          }
-        } else {
-          const f = root.querySelector('iframe');
-          if (!f) return false;
-          const r = f.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) {
-            window.__kbTurnstileBox = { x: r.left, y: r.top, w: r.width, h: r.height };
-            return true;
-          }
-        }
-        return false;
-      };
-      if (!probe()) {
-        const mo = new MutationObserver(() => { if (probe()) mo.disconnect(); });
-        mo.observe(root, { childList: true, subtree: true });
-      }
-    }
-    return root;
-  };
-  if (isTop) {
-    window.addEventListener('message', function (e) {
-      const d = e.data;
-      if (d && d.__kbTurnstileRatio && window.__kbTurnstileBox) {
-        const b = window.__kbTurnstileBox;
-        window.__kbTurnstileTarget = {
-          x: b.x + b.w * d.__kbTurnstileRatio.xRatio,
-          y: b.y + b.h * d.__kbTurnstileRatio.yRatio
-        };
-      }
-    });
-  }
-})();
-"""
-
-_EXISTS_JS = """
-(function(){
-    return document.querySelector('input[name="cf-turnstile-response"]') !== null;
-})()
-"""
-
-_SOLVED_JS = """
-(function(){
-    var i = document.querySelector('input[name="cf-turnstile-response"]');
-    return !!(i && i.value && i.value.length > 20);
-})()
-"""
+# Turnstile 逻辑由 playwright_engine.PlaywrightSession 按 flankeling/katabump-renew-multi 实现
 
 # ===== 自动续期相关 =====
 
@@ -239,73 +163,6 @@ def js_fill_input(sb, selector: str, text: str):
     }})()
     """)
 
-def find_turnstile_target(sb):
-    """返回 closed shadow DOM 内复选框在顶层视口的精确坐标 (x, y)。"""
-    try:
-        target = sb.execute_script("window.__kbTurnstileTarget || null")
-        if target and target.get("x") and target.get("y"):
-            print(f"  🎯 Turnstile 复选框坐标: ({target['x']:.0f}, {target['y']:.0f})")
-            return float(target["x"]), float(target["y"])
-    except Exception:
-        pass
-    return None
-
-
-def cdp_click(sb, x, y):
-    """拟人化 CDP 鼠标事件：随机轨迹、抖动与停顿。"""
-    import random
-    start_x = x + random.uniform(70, 150)
-    start_y = y + random.uniform(45, 110)
-    steps = random.randint(6, 12)
-    for i in range(1, steps + 1):
-        t = i / steps
-        sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mouseMoved",
-            "x": start_x + (x - start_x) * t + random.uniform(-1.5, 1.5),
-            "y": start_y + (y - start_y) * t + random.uniform(-1.5, 1.5),
-        })
-        time.sleep(random.uniform(0.012, 0.035))
-    time.sleep(random.uniform(0.08, 0.22))
-    sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
-        "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1,
-    })
-    time.sleep(random.uniform(0.05, 0.13))
-    sb.execute_cdp_cmd("Input.dispatchMouseEvent", {
-        "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1,
-    })
-
-
-def solve_turnstile(sb, max_wait=15):
-    """True=已通过, False=点击但未通过, None=无挑战。"""
-    deadline = time.time() + max_wait
-    while time.time() < deadline:
-        target = find_turnstile_target(sb)
-        if target:
-            print("  🖱️ 检测到 Turnstile，发送真实鼠标点击")
-            cdp_click(sb, *target)
-            for _ in range(14):
-                if sb.execute_script(_SOLVED_JS):
-                    print("  ✅ Turnstile 验证通过")
-                    return True
-                time.sleep(0.7)
-            return False
-        time.sleep(0.6)
-    return None
-
-
-def turnstile_ready(sb):
-    """没有挑战，或 cf-turnstile-response 已填充。"""
-    try:
-        return bool(sb.execute_script("""
-            (function(){
-                var el = document.querySelector('input[name="cf-turnstile-response"]');
-                return !el || !!(el.value && el.value.length > 20);
-            })()
-        """))
-    except Exception:
-        return True
-
-
 #  登录服务端反馈与账户登录
 def _login_feedback(sb):
     """读取提交后的服务端提示，区分 token 被拒与账号密码错误。"""
@@ -318,7 +175,7 @@ def _login_feedback(sb):
         pass
     try:
         return (sb.execute_script(
-            "return (document.body && document.body.innerText || '').slice(0, 400)"
+            "(function(){ return (document.body && document.body.innerText || '').slice(0, 400); })()"
         ) or "").strip()
     except Exception:
         return ""
@@ -379,8 +236,8 @@ def login(sb, email=None, password=None) -> bool:
 
     # 登录页带 Turnstile；机房 IP 下单次点击经常不生效，最多重试 3 轮
     for attempt in range(3):
-        result = solve_turnstile(sb, max_wait=6)
-        if result is not False and turnstile_ready(sb):
+        result = sb.solve_turnstile(max_wait=6)
+        if result is not False and sb.turnstile_ready():
             break
         print(f"⚠️ 登录页 Turnstile 第 {attempt + 1} 轮未通过，重试", "WARN")
         time.sleep(0.8)
@@ -715,16 +572,8 @@ def main():
         print("🌐 未使用代理，直连访问")
     _probe_cf_network(sb_kwargs.get("proxy"))
 
-    if BROWSER_ENGINE == "nodriver":
-        from nodriver_engine import NodriverSession
-        def make_session():
-            return NodriverSession(proxy=sb_kwargs.get("proxy"))
-        print("🧭 浏览器引擎: nodriver (纯 CDP)")
-    else:
-        from seleniumbase import SB
-        def make_session():
-            return SB(**sb_kwargs)
-        print("🧭 浏览器引擎: seleniumbase (UC 模式)")
+    from playwright_engine import PlaywrightSession
+    print("🧭 浏览器引擎: Playwright + 系统 Chrome (Turnstile 逻辑完全对齐 katabump-renew-multi)")
 
     accounts = load_accounts()
     if not accounts:
@@ -739,11 +588,7 @@ def main():
         print(f"📧 账号 {idx}/{len(accounts)}: {acct['email']}")
         print("=" * 30)
 
-        with make_session() as sb:
-            try:
-                sb.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": _TURNSTILE_HOOK})
-            except Exception as e:
-                print(f"  ⚠️ 注入 Turnstile hook 失败: {e}")
+        with PlaywrightSession(proxy=sb_kwargs.get("proxy")) as sb:
             try:
                 sb.open("https://api.ip.sb/ip")
                 print(f"📍  当前出口IP: {sb.get_text('body')}")

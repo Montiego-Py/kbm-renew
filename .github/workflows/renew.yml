@@ -20,16 +20,12 @@ jobs:
         python-version: '3.12'
 
     - name: 🛠️ 安装系统依赖和python依赖
-      env:
-        BROWSER_ENGINE: ${{ secrets.BROWSER_ENGINE }}
       run: |
         sudo apt-get update
-        sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
-        if [ "$BROWSER_ENGINE" = "nodriver" ]; then
-          pip install "requests[socks]" nodriver opencv-python-headless
-        else
-          pip install "requests[socks]" seleniumbase
-          seleniumbase install chromedriver
+        sudo apt-get install -y xvfb fonts-noto-cjk
+        pip install "playwright>=1.49,<2" "requests[socks]"
+        if ! command -v google-chrome >/dev/null 2>&1; then
+          python -m playwright install --with-deps chrome
         fi
 
     - name: ⚙ 设置代理 (sing-box)
@@ -47,9 +43,8 @@ jobs:
         HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        BROWSER_ENGINE: ${{ secrets.BROWSER_ENGINE }}
       run: |
-        xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+        xvfb-run --auto-servernum --server-args="-screen 0 1440x900x24" \
           python3 app.py
 
     # 更新时间到 time.txt, 避免仓库长期无提交导致定时任务被暂停
