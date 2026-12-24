@@ -275,7 +275,12 @@ def _x11_paste(text):
 
 
 def _clear_clipboard():
-    subprocess.run(["xclip", "-selection", "clipboard"], input=b"", capture_output=True, timeout=5)
+    # xclip 会 fork 后台进程持有剪贴板，stdout/stderr 必须重定向到 DEVNULL，否则管道不关闭会卡到超时
+    try:
+        subprocess.run(["xclip", "-selection", "clipboard"], input=b"",
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except Exception:
+        pass
 
 
 def _x11_fill_field(pos, text):

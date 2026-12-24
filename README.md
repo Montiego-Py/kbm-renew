@@ -36,5 +36,6 @@ X11 系统键鼠过登录页 Cloudflare Turnstile，登录后通过 CDP 接管�
 ━━━━━━━━━━━━━━━━━━━━━━
 ## 🙏 鸣谢
 
-- 续期方案参考自 [eooce/katabump-renew](https://github.com/eooce/katabump-renew)。
-- Turnstile 过盾参数与策略参考自 [kyuphoenix/cloudflare-solver](https://github.com/kyuphoenix/cloudflare-solver)（WebGL/llvmpipe、窗口焦点、先被动后点击、减少指纹干扰旗标）。
+- 续期业务流程（Dashboard → 服务器详情 → Renew 模态框 → 结果推送）与账号配置参考自 [eooce/katabump-renew](https://github.com/eooce/katabump-renew)。
+- Turnstile 过盾环境与策略（llvmpipe WebGL 启动参数、窗口焦点、先被动后点击、减少反检测旗标）参考自 [kyuphoenix/cloudflare-solver](https://github.com/kyuphoenix/cloudflare-solver) 的实测结论。
+- 浏览器与系统工具：[Playwright](https://github.com/microsoft/playwright)（阶段2 CDP 接管）、Xvfb + xdotool + Pillow（阶段1 X11 键鼠与画面定位）。

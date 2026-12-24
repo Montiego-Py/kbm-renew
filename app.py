@@ -271,31 +271,32 @@ def main():
         print(f"📧 账号 {idx}/{len(accounts)}: {acct['email']}")
         print("=" * 30)
 
-        ok, reason, profile_dir, cdp_port = os_x11_login(
-            acct["email"], acct["password"],
-            proxy=proxy_str, timezone_id=timezone_id, base_url=BASE_URL,
-        )
+        profile_dir = None
         try:
+            ok, reason, profile_dir, cdp_port = os_x11_login(
+                acct["email"], acct["password"],
+                proxy=proxy_str, timezone_id=timezone_id, base_url=BASE_URL,
+            )
             if ok:
-                try:
-                    print("🧭 通过 CDP 接管登录后的 Chrome 续期...", flush=True)
-                    with PlaywrightSession(cdp_port) as sb:
-                        sb.open(BASE_URL + "/dashboard")
-                        time.sleep(6)
-                        page_title = sb.get_title() or ""
-                        cur_url = (sb.get_current_url() or "").lower()
-                        print(f"📍 当前 URL: {sb.get_current_url()} | 标题: {page_title}", flush=True)
-                        if "dashboard" in page_title.lower() or f"{BASE_URL}/dashboard" in cur_url:
-                            renew_server(sb)
-                        else:
-                            ok = False
-                            reason = f"接管会话未进入 Dashboard（当前页面: {page_title} / {cur_url}）"
-                except Exception as e:
-                    ok = False
-                    reason = f"续期阶段异常: {type(e).__name__}: {e}"[:200]
+                print("🧭 通过 CDP 接管登录后的 Chrome 续期...", flush=True)
+                with PlaywrightSession(cdp_port) as sb:
+                    sb.open(BASE_URL + "/dashboard")
+                    time.sleep(6)
+                    page_title = sb.get_title() or ""
+                    cur_url = (sb.get_current_url() or "").lower()
+                    print(f"📍 当前 URL: {sb.get_current_url()} | 标题: {page_title}", flush=True)
+                    if "dashboard" in page_title.lower() or f"{BASE_URL}/dashboard" in cur_url:
+                        renew_server(sb)
+                    else:
+                        ok = False
+                        reason = f"接管会话未进入 Dashboard（当前页面: {page_title} / {cur_url}）"
+        except Exception as e:
+            ok = False
+            reason = f"运行异常: {type(e).__name__}: {e}"[:200]
         finally:
-            close_login_browser(profile_dir)
-            shutil.rmtree(profile_dir, ignore_errors=True)
+            if profile_dir:
+                close_login_browser(profile_dir)
+                shutil.rmtree(profile_dir, ignore_errors=True)
 
         if not ok:
             failed_logins += 1
